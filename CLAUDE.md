@@ -472,4 +472,11 @@ Configuration follows a hierarchy:
   3.12-3.14, while formatting, linting, and type checking run once on Python 3.14
 - TUI has tests too: pure marking/validation logic in `tests/test_tui_marking.py`, and
   Textual `run_test()` pilot harness tests in `tests/test_tui_app.py` (async, `asyncio_mode = "auto"`)
+- **SHA-256 repositories are refused** (`utils/repo_format.py`, checked in `BranchKeeper.__init__`
+  and `undo`). GitPython 3.2.x misreads them silently: merged branches show as `active` with
+  unknown age. Once a GitPython release with the git-CLI backend ships, raise the floor, add
+  `"sha256"` to `SUPPORTED_OBJECT_FORMATS`, and drop the strict xfail in
+  `tests/test_repo_format.py`, which starts failing (XPASS) when the upgrade fixes it
+- Tests set `GIT_CONFIG_GLOBAL` to a fixture file (`tests/conftest.py`), so a developer's
+  `~/.gitconfig` (e.g. `init.defaultObjectFormat = sha256`) cannot change fixture repos
 - Branch deletions are journaled and recoverable via `git-branch-keeper undo` as long as the commit objects exist

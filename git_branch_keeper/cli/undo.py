@@ -7,7 +7,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
-from git_branch_keeper.exceptions import GIT_ERRORS
+from git_branch_keeper.exceptions import GIT_ERRORS, UnsupportedRepositoryError
 from git_branch_keeper.services.deletion_journal import DeletionJournal
 from git_branch_keeper.services.undo_service import (
     pick_entry,
@@ -16,6 +16,7 @@ from git_branch_keeper.services.undo_service import (
     restore_entry,
 )
 from git_branch_keeper.utils.logging import get_logger
+from git_branch_keeper.utils.repo_format import ensure_supported_object_format
 
 console = Console()
 logger = get_logger(__name__)
@@ -68,6 +69,10 @@ def run_undo(
 
     try:
         repo = git.Repo(repo_path)
+        ensure_supported_object_format(repo)
+    except UnsupportedRepositoryError as e:
+        console.print(f"[red]{escape(str(e))}[/red]")
+        return 1
     except GIT_ERRORS as e:
         console.print(f"[red]Could not open repository: {escape(str(e))}[/red]")
         return 1

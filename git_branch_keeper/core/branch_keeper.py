@@ -42,6 +42,7 @@ from git_branch_keeper.services.git.github import resolve_github_token
 from git_branch_keeper.utils.logging import get_logger
 from git_branch_keeper.utils.patterns import is_protected_name
 from git_branch_keeper.utils.remotes import detect_remote_name, get_remote_url
+from git_branch_keeper.utils.repo_format import ensure_supported_object_format
 from git_branch_keeper.utils.threading import get_optimal_worker_count
 
 console = Console()
@@ -99,6 +100,7 @@ class BranchKeeper:
             self.repo = git.Repo(self.repo_path)
         except GIT_ERRORS as e:
             raise GitBranchKeeperError(f"Error initializing repository: {e}") from e
+        ensure_supported_object_format(self.repo)
 
         # Detect which remote to use (prefers "origin"; adapts to a single non-origin remote)
         self.remote_name = detect_remote_name(self.repo)

@@ -98,3 +98,7 @@ class LocalDeletionRefusedError(GitBranchKeeperError):
     Nothing was deleted. Raised through `GitOperations.delete_branch`'s fail-closed
     handler so the caller reports git's own reason rather than a generic failure.
     """
+
+
+class UnsupportedRepositoryError(GitBranchKeeperError):
+    """The repository uses a format GBK cannot analyse correctly (e.g. SHA-256 objects)."""

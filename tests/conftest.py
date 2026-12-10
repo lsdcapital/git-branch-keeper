@@ -19,6 +19,16 @@ def isolate_user_state(monkeypatch, tmp_path):
     monkeypatch.setenv("GBK_DISABLE_GH_AUTH_FALLBACK", "1")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
+    # Git itself must not read the developer's ~/.gitconfig either: settings such as
+    # init.defaultObjectFormat=sha256 change what every fixture repo is made of.
+    gitconfig = tmp_path / ".gitconfig-tests"
+    gitconfig.write_text(
+        "[init]\n\tdefaultObjectFormat = sha1\n"
+        "[user]\n\tname = Test User\n\temail = test@example.com\n"
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
 
 @pytest.fixture
 def temp_dir():

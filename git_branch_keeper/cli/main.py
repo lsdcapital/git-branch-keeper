@@ -11,6 +11,7 @@ from rich.markup import escape
 from git_branch_keeper.cli.args import parse_args
 from git_branch_keeper.config import Config, load_config
 from git_branch_keeper.core import BranchKeeper
+from git_branch_keeper.exceptions import UnsupportedRepositoryError
 from git_branch_keeper.utils.logging import setup_logging
 
 console = Console()
@@ -193,6 +194,12 @@ def main():
             _print_json(_json_error("OPERATION_CANCELLED", "Operation cancelled by user"))
         else:
             console.print("\n[yellow]Operation cancelled by user[/yellow]")
+        return 1
+    except UnsupportedRepositoryError as e:
+        if output_json:
+            _print_json(_json_error("UNSUPPORTED_REPOSITORY", str(e)))
+        else:
+            console.print(f"\n[red]{escape(str(e))}[/red]\n")
         return 1
     except RuntimeError as e:
         # RuntimeError is used for expected errors (like unavailable GitHub auth)
