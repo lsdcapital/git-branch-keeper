@@ -140,6 +140,21 @@ class GitOperations:
             logger.warning(f"Could not synchronize {self.remote_name}: {detail}")
             return False, detail
 
+    def get_all_live_remote_branch_shas(self) -> tuple[dict[str, str] | None, str | None]:
+        """Fetch all live server branch tips in one ``git ls-remote`` round-trip."""
+        try:
+            repo = self._get_repo()
+            output = repo.git.ls_remote("--heads", self.remote_name).strip()
+            shas: dict[str, str] = {}
+            prefix = "refs/heads/"
+            for line in output.splitlines():
+                fields = line.split()
+                if len(fields) == 2 and fields[1].startswith(prefix):
+                    shas[fields[1][len(prefix) :]] = fields[0]
+            return shas, None
+        except git.exc.GitCommandError as error:
+            return None, self._git_error_detail(error)
+
     def get_live_remote_branch_sha(self, branch_name: str) -> tuple[str | None, str | None]:
         """Return the server's exact branch tip, distinguishing absence from failure."""
         try:
@@ -368,6 +383,8 @@ class GitOperations:
         batch_id: str | None = None,
         verify_remote: Callable[[str], bool] | None = None,
         expected_sha: str | None = None,
+        live_remote_shas: dict[str, str] | None = None,
+        defer_ref_invalidate: bool = False,
     ) -> bool:
         """Delete a branch locally, and remotely only when explicitly requested.
 
@@ -405,8 +422,9 @@ class GitOperations:
                     )
                     return False
 
-                # Refresh remote state at the same execution boundary.
-                has_remote = self.has_remote_branch(branch_name, refresh=True)
+                # Refresh remote state at the same execution boundary (skip full rescan
+                # when a batch caller already refreshed refs at batch start).
+                has_remote = self.has_remote_branch(branch_name, refresh=not defer_ref_invalidate)
                 should_delete_remote = has_remote and delete_remote
                 remote_kept_reason: str | None = None
 
@@ -418,7 +436,10 @@ class GitOperations:
                     )
 
                 if should_delete_remote:
-                    live_sha, error = self.get_live_remote_branch_sha(branch_name)
+                    if live_remote_shas is not None:
+                        live_sha, error = live_remote_shas.get(branch_name), None
+                    else:
+                        live_sha, error = self.get_live_remote_branch_sha(branch_name)
                     if error:
                         raise ValueError(f"Could not verify remote tip: {error}")
                     if live_sha is None:
@@ -552,6 +573,10 @@ class GitOperations:
                             batch_id=batch_id,
                         )
 
+                if defer_ref_invalidate and (local_deleted or remote_deleted):
+                    self.ref_resolver.drop_ref(
+                        branch_name, local=local_deleted, remote=remote_deleted
+                    )
                 return True
 
             except (BranchMovedError, LocalDeletionRefusedError):
@@ -565,7 +590,8 @@ class GitOperations:
                 )
                 return False
             finally:
-                self.ref_resolver.invalidate()
+                if not defer_ref_invalidate:
+                    self.ref_resolver.invalidate()
 
     def _force_delete_local_branch(self, repo, branch_name: str, expected_sha: str) -> None:
         """`git branch -D`, but only if the branch still points at expected_sha.
@@ -595,6 +621,8 @@ class GitOperations:
         dry_run: bool = False,
         batch_id: str | None = None,
         verify_merge: Callable[[], bool] | None = None,
+        live_remote_shas: dict[str, str] | None = None,
+        defer_ref_invalidate: bool = False,
     ) -> RemoteDeletionResult:
         """Delete a remote-only ref if it still has the expected tip.
 
@@ -606,7 +634,9 @@ class GitOperations:
         with self._git_operation():
             try:
                 repo = self._get_repo()
-                state = self.ref_resolver.snapshot(repo, refresh=True).get(branch_name)
+                state = self.ref_resolver.snapshot(repo, refresh=not defer_ref_invalidate).get(
+                    branch_name
+                )
                 if not state or not state.has_remote or state.has_local:
                     message = "Branch location changed before remote deletion"
                     logger.warning(f"Refusing remote-only deletion of {branch_name}: {message}")
@@ -624,7 +654,10 @@ class GitOperations:
                         message=message,
                     )
 
-                live_sha, live_error = self.get_live_remote_branch_sha(branch_name)
+                if live_remote_shas is not None:
+                    live_sha, live_error = live_remote_shas.get(branch_name), None
+                else:
+                    live_sha, live_error = self.get_live_remote_branch_sha(branch_name)
                 if live_error:
                     return RemoteDeletionResult(
                         success=False,
@@ -697,6 +730,8 @@ class GitOperations:
                     had_local=False,
                 )
                 self._discard_remote_tracking_ref(repo, branch_name, expected_sha)
+                if defer_ref_invalidate:
+                    self.ref_resolver.drop_ref(branch_name, remote=True)
                 self._console_print(
                     f"[green]Deleted remote-only branch "
                     f"{escape(self.remote_name)}/{escape(branch_name)}[/green]"
@@ -717,4 +752,5 @@ class GitOperations:
                     message=f"Unexpected remote deletion error: {e}",
                 )
             finally:
-                self.ref_resolver.invalidate()
+                if not defer_ref_invalidate:
+                    self.ref_resolver.invalidate()

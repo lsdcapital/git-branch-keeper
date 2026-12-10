@@ -173,6 +173,43 @@ class GitHubService:
                 f"Could not verify PR protection for {branch_name}; deletion blocked",
             ) from e
 
+    def get_open_pr_branches(self) -> set[str]:
+        """Return all same-org branch names that currently have an open PR in one call.
+
+        Raises GitHubAPIError when configured protection cannot be verified so
+        batch deletion fails closed instead of making N per-branch REST calls.
+        """
+        if self.setup_failed:
+            raise GitHubAPIError(
+                "verify open pull requests", "GitHub setup failed; deletion blocked"
+            )
+        if not self.is_enabled() or self.gh_repo is None or self.github_repo is None:
+            return set()
+
+        org_name = self.github_repo.split("/")[0].casefold()
+        try:
+            with self._api_lock:
+                open_branches: set[str] = set()
+                for pr in self.gh_repo.get_pulls(state="open"):
+                    head = getattr(pr, "head", None)
+                    head_ref = self._safe_str(getattr(head, "ref", None))
+                    if not head_ref:
+                        continue
+                    head_repo = self._safe_str(
+                        getattr(getattr(head, "repo", None), "full_name", None)
+                    )
+                    if head_repo and org_name and head_repo.split("/")[0].casefold() != org_name:
+                        continue
+                    open_branches.add(head_ref)
+                return open_branches
+        except GITHUB_ERRORS as e:
+            if self._is_rate_limit_error(e):
+                self._rate_limited = True
+            raise GitHubAPIError(
+                "verify open pull requests",
+                "Could not verify PR protection; deletion blocked",
+            ) from e
+
     def _empty_pr_data(self) -> dict:
         """Return the default PR data shape used throughout the app."""
         return {

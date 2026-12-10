@@ -319,6 +319,10 @@ class BranchKeeper:
         expected_tip_sha: str | None = None,
         merge_detection: dict | None = None,
         allow_unmerged_remote: bool = False,
+        open_pr_branches: set[str] | None = None,
+        live_remote_shas: dict[str, str] | None = None,
+        defer_cache_update: bool = False,
+        defer_ref_invalidate: bool = False,
     ) -> tuple[bool, str | None]:
         """Delete a branch or show what would be deleted in dry-run mode.
 
@@ -349,7 +353,9 @@ class BranchKeeper:
             # Refresh location at the execution boundary. Merged remote-only refs
             # are valid cleanup targets, but take a separate path because their
             # only mutation is necessarily on the configured remote.
-            has_local = self.git_service.has_local_branch(branch_name, refresh=True)
+            has_local = self.git_service.has_local_branch(
+                branch_name, refresh=not defer_ref_invalidate
+            )
             if not has_local:
                 return self._delete_remote_only_branch(
                     branch_name,
@@ -358,6 +364,10 @@ class BranchKeeper:
                     expected_tip_sha=expected_tip_sha,
                     merge_detection=merge_detection,
                     allow_unmerged_remote=allow_unmerged_remote,
+                    open_pr_branches=open_pr_branches,
+                    live_remote_shas=live_remote_shas,
+                    defer_cache_update=defer_cache_update,
+                    defer_ref_invalidate=defer_ref_invalidate,
                 )
 
             current_tip_sha = self.git_service.get_branch_tip_sha(branch_name)
@@ -369,8 +379,13 @@ class BranchKeeper:
                 )
                 return False, error_msg
 
-            # Check for open PRs first
-            if self.github_service.has_open_pr(branch_name):
+            # Check for open PRs first (use batch snapshot when supplied by perform_deletion)
+            has_open = (
+                branch_name in open_pr_branches
+                if open_pr_branches is not None
+                else self.github_service.has_open_pr(branch_name)
+            )
+            if has_open:
                 error_msg = "Has open pull request"
                 self._console_print(
                     f"[yellow]Skipping {branch_name} - {escape(error_msg)}[/yellow]"
@@ -494,19 +509,6 @@ class BranchKeeper:
                     self._console_print(f"Would delete local branch {branch_name} ({reason})")
                 return True, None
 
-            # Narrow the remaining window: the status probe above builds a
-            # temporary worktree and can take seconds, so check once more with
-            # nothing but the delete left to do.
-            recheck = self.git_service.worktree_service.find_worktree_for_branch(
-                branch_name, refresh=True
-            )
-            if recheck is not None:
-                error_msg = f"Branch was checked out in a worktree ({recheck.path})"
-                self._console_print(
-                    f"[yellow]Cannot delete {branch_name} - {escape(error_msg)}[/yellow]"
-                )
-                return False, error_msg
-
             # Confirm "merged" against live git before discarding anything. The row
             # being acted on may have come from the on-disk cache or from an analysis
             # run that happened long before the user confirmed, and a branch that has
@@ -525,29 +527,34 @@ class BranchKeeper:
                 return False, error_msg
 
             # Delete the branch
-            remote_checks = {}
+            remote_checks: dict = {}
             if self.owned_remote_only and delete_remote:
+                # Ownership was just verified against current_tip_sha above; only
+                # re-query GitHub if the live SHA somehow differs.
+                verified_sha = current_tip_sha
                 remote_checks["verify_remote"] = lambda sha: (
                     sha == self.owned_remote_tips.get(branch_name)
-                    and self._verify_owned_remote(branch_name, sha)
+                    and (sha == verified_sha or self._verify_owned_remote(branch_name, sha))
                 )
-            # Lease the delete to the tip validated above. Everything since (PR fetch,
-            # worktree refreshes, the temp-worktree status probe) takes seconds, and
-            # for stale branches nothing else re-checks the tip. This also covers rows
-            # with no recorded tip_sha, which skipped the expected-tip comparison.
+            # Lease the delete to the tip validated above. GitOperations.delete_branch
+            # re-checks worktree membership and tip SHA immediately before mutating.
             success = self.git_service.delete_branch(
                 branch_name,
                 self.dry_run,
                 delete_remote=delete_remote,
                 batch_id=batch_id,
                 expected_sha=current_tip_sha,
+                live_remote_shas=live_remote_shas,
+                defer_ref_invalidate=defer_ref_invalidate,
                 **remote_checks,
             )
 
-            # If deletion was successful, remove from cache
+            # If deletion was successful, remove from cache (deferred to one batch write
+            # when called from perform_deletion).
             if success:
-                self.cache_service.remove_branch_from_cache(branch_name)
-                logger.debug(f"Removed {branch_name} from cache after deletion")
+                if not defer_cache_update:
+                    self.cache_service.remove_branch_from_cache(branch_name)
+                    logger.debug(f"Removed {branch_name} from cache after deletion")
                 return True, None
             else:
                 return False, "Git deletion failed (may be protected remotely)"
@@ -567,6 +574,10 @@ class BranchKeeper:
         expected_tip_sha: str | None = None,
         merge_detection: dict | None = None,
         allow_unmerged_remote: bool = False,
+        open_pr_branches: set[str] | None = None,
+        live_remote_shas: dict[str, str] | None = None,
+        defer_cache_update: bool = False,
+        defer_ref_invalidate: bool = False,
     ) -> tuple[bool, str | None]:
         """Delete a remote-only branch with merge proof or an explicit override.
 
@@ -595,14 +606,19 @@ class BranchKeeper:
             )
             return False, error_msg
 
-        if not self.git_service.has_remote_branch(branch_name, refresh=True):
+        if not self.git_service.has_remote_branch(branch_name, refresh=not defer_ref_invalidate):
             error_msg = f"No branch exists on {self.remote_name}"
             self._console_print(
                 f"[yellow]Cannot delete {branch_name} - {escape(error_msg)}[/yellow]"
             )
             return False, error_msg
 
-        if self.github_service.has_open_pr(branch_name):
+        has_open = (
+            branch_name in open_pr_branches
+            if open_pr_branches is not None
+            else self.github_service.has_open_pr(branch_name)
+        )
+        if has_open:
             error_msg = "Has open pull request"
             self._console_print(f"[yellow]Skipping {branch_name} - {escape(error_msg)}[/yellow]")
             self.stats["skipped_pr"] += 1
@@ -628,12 +644,13 @@ class BranchKeeper:
         ):
             return False, "Remote branch is not an unchanged merged PR owned by your GitHub account"
 
-        # The mutation service performs the single live remote check, then calls
-        # the merge verifier before pushing with a lease. Already-absent refs
-        # remain idempotent successes without needing merge proof.
+        # The mutation service performs the live remote check (or uses the batch
+        # ls-remote snapshot), then calls verify_merge once before pushing with a
+        # lease. Ownership for expected_sha was already verified above, so
+        # owned_remote_only does not repeat the same GitHub REST call.
         def verify_merge() -> bool:
             if self.owned_remote_only:
-                return self._verify_owned_remote(branch_name, expected_sha)
+                return True
             return self._has_current_merge_proof(branch_name, merge_detection=merge_detection)
 
         result = self.git_service.delete_remote_only_branch(
@@ -644,11 +661,13 @@ class BranchKeeper:
             verify_merge=(
                 None if allow_unmerged_remote and not self.owned_remote_only else verify_merge
             ),
+            live_remote_shas=live_remote_shas,
+            defer_ref_invalidate=defer_ref_invalidate,
         )
         if result.success:
             if self.dry_run:
                 self._console_print(result.message)
-            else:
+            elif not defer_cache_update:
                 self.cache_service.remove_branch_from_cache(branch_name)
                 logger.debug(f"Removed {branch_name} from cache after remote-only deletion")
             return True, None
@@ -1815,97 +1834,154 @@ class BranchKeeper:
         if branches_to_delete and batch_id is None and not self.dry_run:
             batch_id = self.git_service.deletion_journal.new_batch_id()
 
-        with progress_context as progress:
-            task = (
-                progress.add_task("Cleaning up...", total=total_steps)
-                if progress is not None and total_steps
-                else None
-            )
+        # Batch-prefetch live safety checks once per cleanup run instead of repeating
+        # per-branch GitHub REST calls, `git ls-remote`, and full 400+ ref scans.
+        open_pr_branches: set[str] | None = None
+        open_pr_error: str | None = None
+        if (
+            total_steps >= 2
+            and isinstance(self.github_service, GitHubService)
+            and (self.github_service.is_enabled() or self.github_service.setup_failed)
+        ):
+            try:
+                open_pr_branches = self.github_service.get_open_pr_branches()
+            except GitHubAPIError as error:
+                open_pr_error = str(error)
 
-            # Remove worktrees first. In dry-run mode, report what would happen
-            # without touching worktree directories or Git metadata.
-            for wt in worktrees_to_remove:
-                message = f"Removing worktree {wt.worktree_path}"
-                self._emit_operation_progress(
-                    progress_callback, "Cleaning up", completed, total_steps, message
+        live_remote_shas: dict[str, str] | None = None
+        if self.delete_remote and len(branches_to_delete) >= 2:
+            shas, _ = self.git_service.get_all_live_remote_branch_shas()
+            if isinstance(shas, dict):
+                live_remote_shas = shas
+
+        batch_defer = len(branches_to_delete) >= 2
+        if batch_defer:
+            self.git_service.ref_resolver.snapshot(refresh=True)
+
+        try:
+            with progress_context as progress:
+                task = (
+                    progress.add_task("Cleaning up...", total=total_steps)
+                    if progress is not None and total_steps
+                    else None
                 )
-                if self.dry_run:
-                    self._console_print(f"Would remove worktree at {escape(str(wt.worktree_path))}")
-                    removed_worktrees.append(wt.worktree_path)
-                    update_progress("Would remove worktree")
-                    continue
 
-                if wt.name == self.main_branch or is_protected_name(
-                    wt.name, self.protected_branches
-                ):
-                    failed_worktrees.append(
-                        (
-                            wt.worktree_path,
-                            f"Cannot remove worktree for protected branch: {wt.name}",
-                        )
+                # Remove worktrees first. In dry-run mode, report what would happen
+                # without touching worktree directories or Git metadata.
+                for wt in worktrees_to_remove:
+                    message = f"Removing worktree {wt.worktree_path}"
+                    self._emit_operation_progress(
+                        progress_callback, "Cleaning up", completed, total_steps, message
                     )
-                    update_progress("Protected branch blocked worktree removal")
-                    continue
+                    if self.dry_run:
+                        self._console_print(
+                            f"Would remove worktree at {escape(str(wt.worktree_path))}"
+                        )
+                        removed_worktrees.append(wt.worktree_path)
+                        update_progress("Would remove worktree")
+                        continue
 
-                try:
-                    if self.github_service.has_open_pr(wt.name):
-                        raise GitHubAPIError("verify open pull requests", "Has open pull request")
-                except GitHubAPIError as error:
-                    failed_worktrees.append((wt.worktree_path, str(error)))
-                    update_progress("PR protection blocked worktree removal")
-                    continue
+                    if wt.name == self.main_branch or is_protected_name(
+                        wt.name, self.protected_branches
+                    ):
+                        failed_worktrees.append(
+                            (
+                                wt.worktree_path,
+                                f"Cannot remove worktree for protected branch: {wt.name}",
+                            )
+                        )
+                        update_progress("Protected branch blocked worktree removal")
+                        continue
 
-                # Only elevate to force=True for orphaned worktrees when the directory is
-                # actually absent on disk right now. Never trust cached notes substrings:
-                # a path may contain "[ORPHANED]" or have been recreated since analysis.
-                is_missing_on_disk = bool(wt.worktree_path) and not os.path.lexists(
-                    wt.worktree_path
-                )
-                force = is_missing_on_disk or force_mode
+                    try:
+                        if open_pr_error is not None:
+                            raise GitHubAPIError("verify open pull requests", open_pr_error)
+                        has_open = (
+                            wt.name in open_pr_branches
+                            if open_pr_branches is not None
+                            else self.github_service.has_open_pr(wt.name)
+                        )
+                        if has_open:
+                            raise GitHubAPIError(
+                                "verify open pull requests", "Has open pull request"
+                            )
+                    except GitHubAPIError as error:
+                        failed_worktrees.append((wt.worktree_path, str(error)))
+                        update_progress("PR protection blocked worktree removal")
+                        continue
 
-                success, error_message = self.git_service.worktree_service.remove_worktree(
-                    wt.worktree_path, force=force
-                )
+                    # Only elevate to force=True for orphaned worktrees when the directory is
+                    # actually absent on disk right now. Never trust cached notes substrings:
+                    # a path may contain "[ORPHANED]" or have been recreated since analysis.
+                    is_missing_on_disk = bool(wt.worktree_path) and not os.path.lexists(
+                        wt.worktree_path
+                    )
+                    force = is_missing_on_disk or force_mode
 
-                if success:
-                    removed_worktrees.append(wt.worktree_path)
-                    message = "Removed worktree"
-                else:
-                    failed_worktrees.append((wt.worktree_path, error_message or "Unknown error"))
-                    message = "Failed to remove worktree"
-                update_progress(message)
+                    success, error_message = self.git_service.worktree_service.remove_worktree(
+                        wt.worktree_path, force=force
+                    )
 
-            # Delete branches
-            for branch in branches_to_delete:
-                message = f"Deleting {branch.name}"
-                self._emit_operation_progress(
-                    progress_callback, "Cleaning up", completed, total_steps, message
-                )
-                started = perf_counter()
-                reason = format_deletion_reason(branch.status)
-                success, error_message = self.delete_branch(
-                    branch.name,
-                    reason,
-                    force_mode=force_mode,
-                    batch_id=batch_id,
-                    expected_tip_sha=branch.tip_sha,
-                    merge_detection=branch.merge_detection,
-                    allow_unmerged_remote=allow_unmerged_remote,
-                )
+                    if success:
+                        removed_worktrees.append(wt.worktree_path)
+                        message = "Removed worktree"
+                    else:
+                        failed_worktrees.append(
+                            (wt.worktree_path, error_message or "Unknown error")
+                        )
+                        message = "Failed to remove worktree"
+                    update_progress(message)
 
-                logger.debug(
-                    "Deletion of %s completed in %.2fs (success=%s)",
-                    branch.name,
-                    perf_counter() - started,
-                    success,
-                )
-                if success:
-                    deleted_branches.append(branch.name)
-                    message = f"Deleted {branch.name}"
-                else:
-                    failed_branches.append((branch.name, error_message or "Unknown error"))
-                    message = f"Failed to delete {branch.name}"
-                update_progress(message)
+                # Delete branches
+                for branch in branches_to_delete:
+                    message = f"Deleting {branch.name}"
+                    self._emit_operation_progress(
+                        progress_callback, "Cleaning up", completed, total_steps, message
+                    )
+                    if open_pr_error is not None:
+                        failed_branches.append((branch.name, open_pr_error))
+                        update_progress(f"Failed to delete {branch.name}")
+                        continue
+                    started = perf_counter()
+                    reason = format_deletion_reason(branch.status)
+                    delete_kwargs: dict = {
+                        "force_mode": force_mode,
+                        "batch_id": batch_id,
+                        "expected_tip_sha": branch.tip_sha,
+                        "merge_detection": branch.merge_detection,
+                        "allow_unmerged_remote": allow_unmerged_remote,
+                    }
+                    if open_pr_branches is not None:
+                        delete_kwargs["open_pr_branches"] = open_pr_branches
+                    if live_remote_shas is not None:
+                        delete_kwargs["live_remote_shas"] = live_remote_shas
+                    if batch_defer:
+                        delete_kwargs["defer_cache_update"] = True
+                        delete_kwargs["defer_ref_invalidate"] = True
+                    success, error_message = self.delete_branch(
+                        branch.name,
+                        reason,
+                        **delete_kwargs,
+                    )
+
+                    logger.debug(
+                        "Deletion of %s completed in %.2fs (success=%s)",
+                        branch.name,
+                        perf_counter() - started,
+                        success,
+                    )
+                    if success:
+                        deleted_branches.append(branch.name)
+                        message = f"Deleted {branch.name}"
+                    else:
+                        failed_branches.append((branch.name, error_message or "Unknown error"))
+                        message = f"Failed to delete {branch.name}"
+                    update_progress(message)
+        finally:
+            if batch_defer:
+                if deleted_branches and not self.dry_run:
+                    self.cache_service.remove_branches_from_cache(deleted_branches)
+                self.git_service.ref_resolver.invalidate()
 
         self._emit_operation_progress(
             progress_callback,

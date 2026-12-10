@@ -183,6 +183,31 @@ class BranchRefResolver:
             self._snapshot_generation += 1
             self._snapshot = None
 
+    def drop_ref(self, branch_name: str, *, local: bool = False, remote: bool = False) -> None:
+        """Update the cached snapshot in-memory after deleting a local and/or remote ref.
+
+        Avoids forcing a full 400+ ref ``git for-each-ref`` rescan on every branch
+        during a batch deletion while keeping ``has_local`` / ``has_remote`` accurate.
+        """
+        with self._snapshot_lock:
+            if self._snapshot is None or branch_name not in self._snapshot:
+                return
+            state = self._snapshot[branch_name]
+            new_local = False if local else state.has_local
+            new_remote = False if remote else state.has_remote
+            if not new_local and not new_remote:
+                del self._snapshot[branch_name]
+                return
+            new_remote_tip = None if not new_remote else state.remote_tip_sha
+            new_tip = state.tip_sha if new_local else (new_remote_tip or state.tip_sha)
+            self._snapshot[branch_name] = BranchRefState(
+                tip_sha=new_tip,
+                has_local=new_local,
+                has_remote=new_remote,
+                remote_tip_sha=new_remote_tip,
+                committed_date=state.committed_date,
+            )
+
     def has_local(self, branch_name: str, repo=None, *, refresh: bool = False) -> bool:
         """Whether ``refs/heads/<branch_name>`` exists."""
         state = self.snapshot(repo, refresh=refresh).get(branch_name)

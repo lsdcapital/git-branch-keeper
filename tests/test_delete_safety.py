@@ -496,3 +496,70 @@ def test_delete_branch_and_perform_deletion_refuse_protected_branch_and_worktree
     assert len(failed_wt) == 1
     assert "protected" in failed_wt[0][1].lower()
     assert wt_path.exists()
+
+
+def test_perform_deletion_batches_open_pr_ls_remote_and_cache_updates(git_repo, monkeypatch):
+    """Multi-branch deletion must batch open-PR checks, ls-remote, and cache writes."""
+    from unittest.mock import Mock
+
+    from git_branch_keeper.models.branch import BranchDetails, BranchStatus
+
+    repo = git_repo
+    branch_names = ["feature/b1", "feature/b2", "feature/b3-open-pr"]
+    for name in branch_names:
+        repo.git.checkout("-b", name)
+        repo.git.commit("--allow-empty", "-m", f"work on {name}")
+        repo.git.push("origin", name)
+        repo.git.checkout("main")
+        repo.git.merge("--no-ff", name, "-m", f"merge {name}")
+    repo.git.push("origin", "main")
+
+    keeper = _keeper(repo)
+    keeper.delete_remote = True
+
+    # Simulate enabled GitHub service with 1 open PR on feature/b3-open-pr
+    keeper.github_service.github_repo = "acme/repo"
+    keeper.github_service.gh_repo = Mock()
+    open_pr = Mock(head=Mock(ref="feature/b3-open-pr", repo=Mock(full_name="acme/repo")))
+    keeper.github_service.gh_repo.get_pulls.return_value = [open_pr]
+
+    has_open_spy = Mock(wraps=keeper.github_service.has_open_pr)
+    monkeypatch.setattr(keeper.github_service, "has_open_pr", has_open_spy)
+
+    per_branch_ls_spy = Mock(wraps=keeper.git_service.get_live_remote_branch_sha)
+    monkeypatch.setattr(keeper.git_service, "get_live_remote_branch_sha", per_branch_ls_spy)
+
+    batch_ls_spy = Mock(wraps=keeper.git_service.get_all_live_remote_branch_shas)
+    monkeypatch.setattr(keeper.git_service, "get_all_live_remote_branch_shas", batch_ls_spy)
+
+    cache_batch_spy = Mock(wraps=keeper.cache_service.remove_branches_from_cache)
+    monkeypatch.setattr(keeper.cache_service, "remove_branches_from_cache", cache_batch_spy)
+
+    rows = [
+        BranchDetails(
+            name=name,
+            last_commit_date="2026-01-01",
+            age_days=1,
+            status=BranchStatus.MERGED,
+            modified_files=False,
+            untracked_files=False,
+            staged_files=False,
+            has_remote=True,
+            sync_status="merged-git",
+            tip_sha=repo.heads[name].commit.hexsha,
+        )
+        for name in branch_names
+    ]
+
+    deleted, failed, _, _ = keeper.perform_deletion(rows, [])
+
+    assert set(deleted) == {"feature/b1", "feature/b2"}
+    assert len(failed) == 1
+    assert failed[0][0] == "feature/b3-open-pr"
+    assert "open pull request" in failed[0][1].lower()
+    # Batched: 1 open-PR list call (0 per-branch has_open_pr), 1 ls-remote (0 per-branch), 1 cache write
+    assert keeper.github_service.gh_repo.get_pulls.call_count == 1
+    assert has_open_spy.call_count == 0
+    assert batch_ls_spy.call_count == 1
+    assert per_branch_ls_spy.call_count == 0
+    assert cache_batch_spy.call_count == 1
