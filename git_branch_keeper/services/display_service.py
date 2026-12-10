@@ -118,17 +118,19 @@ class DisplayService:
             console.print("\nLegend:")
             console.print("Location: local = local only      both = local and remote")
             console.print("          remote = remote only (requires --remote for deletion)")
-            console.print("↑ = Unpushed commits      ↓ = Commits to pull")
-            console.print("* = Current branch        +M = Modified files")
-            console.print("+U = Untracked files      +S = Staged files")
-            console.print("Yellow = Would be cleaned up")
+            console.print("* = Current branch        M = Modified files")
+            console.print("U = Untracked files       S = Staged files")
+            console.print("Red = Eligible for cleanup")
+            console.print("Yellow = Blocked / has issues")
             console.print("Cyan = Protected branch")
 
-            # Show branches that would be deleted
+            # Show branches that would be deleted (excluding worktree rows and current branch)
+            branch_rows = [b for b in branch_details if not b.is_worktree]
             branches_to_delete = [
                 branch
-                for branch in branch_details
-                if BranchValidationService.is_deletable(
+                for branch in branch_rows
+                if branch.name != current_branch_name
+                and BranchValidationService.is_deletable(
                     branch,
                     protected_branches,
                     allow_remote_deletion=delete_remote,
@@ -142,8 +144,9 @@ class DisplayService:
                     if branch.has_remote and not branch.has_local:
                         remote_info = "remote only"
                     elif branch.has_remote:
+                        will_delete_remote = delete_remote and branch.status == BranchStatus.MERGED
                         remote_info = (
-                            "local and remote" if delete_remote else "local only, remote kept"
+                            "local and remote" if will_delete_remote else "local only, remote kept"
                         )
                     else:
                         remote_info = "local only"
@@ -162,14 +165,12 @@ class DisplayService:
                 for count, blocked_reason in blocked:
                     console.print(f"  {count} {blocked_reason}")
 
-            # Calculate summary statistics
-            total_branches = len(branch_details)
-            active_branches = sum(1 for b in branch_details if b.status == BranchStatus.ACTIVE)
-            stale_branches = sum(1 for b in branch_details if b.status == BranchStatus.STALE)
-            merged_branches = sum(1 for b in branch_details if b.status == BranchStatus.MERGED)
-            unstarted_branches = sum(
-                1 for b in branch_details if b.status == BranchStatus.UNSTARTED
-            )
+            # Calculate summary statistics (exclude worktree rows so branches aren't double-counted)
+            total_branches = len(branch_rows)
+            active_branches = sum(1 for b in branch_rows if b.status == BranchStatus.ACTIVE)
+            stale_branches = sum(1 for b in branch_rows if b.status == BranchStatus.STALE)
+            merged_branches = sum(1 for b in branch_rows if b.status == BranchStatus.MERGED)
+            unstarted_branches = sum(1 for b in branch_rows if b.status == BranchStatus.UNSTARTED)
 
             # Display summary
             console.print("\nSummary:")

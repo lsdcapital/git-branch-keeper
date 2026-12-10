@@ -7,8 +7,8 @@ on:
   workflow_dispatch:  # Enables manual trigger from GitHub UI
     inputs:
       version_tag:
-        description: 'Version tag to release (e.g., v0.1.0). Leave empty to use current HEAD.'
-        required: false
+        description: 'Version tag to release (e.g., v0.2.0)'
+        required: true
         type: string
 
 permissions:
@@ -16,7 +16,36 @@ permissions:
   id-token: write  # Required for PyPI Trusted Publishers
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        ref: ${{ inputs.version_tag || github.ref }}
+
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.14"
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v10.3.2
+      with:
+        enable-cache: true
+
+    - name: Install dependencies
+      run: uv sync --dev --locked
+
+    - name: Run quality checks
+      run: |
+        uv run black --check .
+        uv run ruff check .
+        uv run mypy .
+        uv run pytest --no-cov
+
   build-and-publish:
+    needs: verify
     runs-on: ubuntu-latest
     environment: release  # Links to GitHub environment for protection rules
 
@@ -42,16 +71,31 @@ jobs:
       run: |
         uv run --locked twine check dist/*
 
+    - name: Resolve release tag
+      id: tag
+      env:
+        INPUT_TAG: ${{ inputs.version_tag }}
+        REF_NAME: ${{ github.ref_name }}
+      run: |
+        TAG="${INPUT_TAG:-$REF_NAME}"
+        echo "name=${TAG}" >> "$GITHUB_OUTPUT"
+        if [[ "$TAG" =~ (a|b|rc|-) ]]; then
+          echo "prerelease=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "prerelease=false" >> "$GITHUB_OUTPUT"
+        fi
+
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v3
       with:
+        tag_name: ${{ steps.tag.outputs.name }}
         # Explicit globs: uv build also writes dist/.gitignore, which dist/* would upload.
         files: |
           dist/*.whl
           dist/*.tar.gz
         generate_release_notes: true
         draft: false
-        prerelease: false
+        prerelease: ${{ steps.tag.outputs.prerelease == 'true' }}
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

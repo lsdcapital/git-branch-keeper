@@ -252,3 +252,31 @@ def test_cli_force_never_discards_uncommitted_worktree_files(git_repo, monkeypat
     assert (wt / "notes.txt").read_text() == "uncommitted follow-up\n"
     assert "feature/done" in [h.name for h in git_repo.heads]
     assert "feature/clean" not in [h.name for h in git_repo.heads]  # clean work still goes
+
+
+def test_json_with_delete_fails_closed(git_repo, monkeypatch, capsys):
+    """--json combined with destructive flags must return exit 2 with JSON error."""
+    import json
+
+    _merged_branch_repo(git_repo, monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["gbk", "--json", "--delete"])
+
+    assert cli_main.main() == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["code"] == "JSON_UNSUPPORTED_FOR_FLAG"
+    assert "feature/done" in [h.name for h in git_repo.heads]
+
+
+def test_undo_eof_returns_nonzero_cleanly(git_repo, monkeypatch, capsys):
+    """Non-interactive stdin EOF during undo confirmation should exit 1 without empty error."""
+    from git_branch_keeper.cli.undo import run_undo
+
+    _merged_branch_repo(git_repo, monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["gbk", "--cli", "--delete", "--force", "--filter", "merged"])
+    assert cli_main.main() == 0
+
+    monkeypatch.setattr(
+        "rich.console.Console.input", lambda *a, **k: (_ for _ in ()).throw(EOFError)
+    )
+    assert run_undo(str(git_repo.working_dir), target=None, force=False) == 1
+    assert "interactive terminal" in capsys.readouterr().out

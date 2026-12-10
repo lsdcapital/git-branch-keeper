@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
+import os
+import tempfile
 from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -13,7 +14,9 @@ import git
 
 from git_branch_keeper.exceptions import GIT_ERRORS
 from git_branch_keeper.models.branch import BranchDetails, BranchStatus
+from git_branch_keeper.services.deletion_journal import DeletionJournal
 from git_branch_keeper.services.git.refs import BranchRefResolver, BranchRefState
+from git_branch_keeper.utils.logging import get_logger
 
 # Import fcntl for POSIX file locking (Unix/Linux/macOS)
 try:
@@ -23,13 +26,19 @@ try:
 except ImportError:
     HAS_FCNTL = False
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class CacheService:
     """Manages caching of branch analysis results."""
 
-    def __init__(self, repo_path: str, remote_name: str = "origin", include_remote: bool = True):
+    def __init__(
+        self,
+        repo_path: str,
+        remote_name: str = "origin",
+        include_remote: bool = True,
+        ref_resolver: BranchRefResolver | None = None,
+    ):
         """Initialize cache service for a repository.
 
         Args:
@@ -38,47 +47,90 @@ class CacheService:
             include_remote: Whether branch discovery includes remote-only branches.
                 Must match ``Config.include_remote_branches`` - see
                 :meth:`_get_current_branch_tips`.
+            ref_resolver: Optional shared ref resolver so cache and discovery reuse
+                the same ``git for-each-ref`` snapshot.
         """
         self.repo_path = Path(repo_path).resolve()
+        self.repo_key = DeletionJournal._repo_key(str(self.repo_path))
         self.remote_name = remote_name
         self.include_remote = include_remote
-        self.ref_resolver = BranchRefResolver(str(self.repo_path), remote_name)
+        self.ref_resolver = ref_resolver or BranchRefResolver(str(self.repo_path), remote_name)
         self.cache_dir = Path.home() / ".git-branch-keeper" / "cache"
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.cache_file = self.cache_dir / f"{self._get_repo_hash()}.json"
+        self.lock_file = self.cache_file.with_suffix(".lock")
 
     def _get_repo_hash(self) -> str:
-        """Generate a unique hash for the repository path."""
-        return hashlib.md5(str(self.repo_path).encode()).hexdigest()
+        """Generate a unique hash for the repository identity (shared across worktrees)."""
+        return hashlib.md5(self.repo_key.encode()).hexdigest()
 
     @contextmanager
-    def _acquire_cache_lock(self, file_handle, operation: str = "read"):
-        """Acquire file lock for cache operations.
+    def _acquire_cache_lock(self, file_handle=None, operation: str = "read"):
+        """Acquire a shared or exclusive lock on the dedicated sibling lockfile.
 
-        Args:
-            file_handle: Open file handle to lock
-            operation: Type of operation ("read" or "write")
-
-        Yields:
-            None when lock is acquired
+        Locking a dedicated ``.lock`` inode (instead of the cache file or a shared
+        ``.tmp`` path) guarantees readers and writers synchronize on the same inode
+        across atomic ``os.replace()`` swaps.
         """
         if not HAS_FCNTL:
             logger.debug("File locking not available on this platform")
             yield
             return
 
-        try:
-            # Acquire exclusive lock for writes, shared lock for reads
+        if file_handle is not None:
             lock_type = fcntl.LOCK_EX if operation == "write" else fcntl.LOCK_SH
-            fcntl.flock(file_handle.fileno(), lock_type)
-            logger.debug(f"Acquired {operation} lock on cache file")
+            try:
+                fcntl.flock(file_handle.fileno(), lock_type)
+                yield
+            finally:
+                try:
+                    fcntl.flock(file_handle.fileno(), fcntl.LOCK_UN)
+                except OSError as e:
+                    logger.debug(f"Error releasing lock: {e}")
+            return
+
+        self.cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(self.lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+        lock_type = fcntl.LOCK_EX if operation == "write" else fcntl.LOCK_SH
+        try:
+            fcntl.flock(fd, lock_type)
+            logger.debug(f"Acquired {operation} lock on cache lockfile")
             yield
         finally:
             try:
-                fcntl.flock(file_handle.fileno(), fcntl.LOCK_UN)
-                logger.debug(f"Released {operation} lock on cache file")
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                logger.debug(f"Released {operation} lock on cache lockfile")
             except OSError as e:
                 logger.debug(f"Error releasing lock: {e}")
+            finally:
+                os.close(fd)
+
+    def _atomic_write_json(self, payload: dict) -> None:
+        """Write JSON atomically via a unique temp file + fsync + os.replace."""
+        self.cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.cache_dir,
+                prefix=f".{self.cache_file.stem}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                os.chmod(tmp_path, 0o600)
+                json.dump(payload, tmp, indent=2)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, self.cache_file)
+            tmp_path = None
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    logger.debug("Could not remove leftover temp cache file")
 
     def _get_current_branch_states(self) -> dict[str, BranchRefState] | None:
         """Return live tip and location state for every branch this repository analyzes.
@@ -152,6 +204,8 @@ class CacheService:
             )
             return False
         cached_tip = cache_data.get("main_tip_sha")
+        if cached_tip is not None and not isinstance(cached_tip, str):
+            return False
         if not cached_tip:
             return True
         current_tip = self._main_tip(main_branch)
@@ -181,7 +235,8 @@ class CacheService:
         try:
             repo = git.Repo(self.repo_path)
             try:
-                output = repo.git.branch("--merged", main_branch, "--format=%(refname:short)")
+                main_rev = self.ref_resolver.resolve(main_branch, repo)
+                output = repo.git.branch(f"--merged={main_rev}", "--format=%(refname:short)")
             finally:
                 repo.close()
         except GIT_ERRORS as e:
@@ -213,23 +268,55 @@ class CacheService:
                 logger.warning("Cache 'branches' is not a dictionary")
                 return False
 
-            # Validate each branch entry
+            if "remote_name" in cache_data and cache_data["remote_name"] != self.remote_name:
+                logger.debug(
+                    f"Cache remote '{cache_data['remote_name']}' != '{self.remote_name}' - ignoring"
+                )
+                return False
+
+            if (
+                "main_tip_sha" in cache_data
+                and cache_data["main_tip_sha"] is not None
+                and not isinstance(cache_data["main_tip_sha"], str)
+            ):
+                logger.warning("Cache 'main_tip_sha' is not a string")
+                return False
+
+            # Validate each branch entry matches deserialize_branch requirements
+            required_fields = (
+                "name",
+                "last_commit_date",
+                "age_days",
+                "status",
+                "modified_files",
+                "untracked_files",
+                "staged_files",
+                "has_remote",
+                "sync_status",
+            )
             for branch_name, branch_data in cache_data["branches"].items():
                 if not isinstance(branch_data, dict):
                     logger.warning(f"Branch data for '{branch_name}' is not a dictionary")
                     return False
 
-                # Check required fields
-                required_fields = ["name", "last_commit_date", "age_days", "status"]
                 for field in required_fields:
                     if field not in branch_data:
                         logger.warning(f"Branch '{branch_name}' missing required field '{field}'")
                         return False
 
-                # Validate last_commit_date is not "unknown"
-                if branch_data["last_commit_date"] == "unknown":
+                if (
+                    not isinstance(branch_data["last_commit_date"], str)
+                    or branch_data["last_commit_date"] == "unknown"
+                ):
                     logger.warning(f"Branch '{branch_name}' has invalid last_commit_date")
                     return False
+
+                for opt_str in ("notes", "tip_sha", "remote_tip_sha"):
+                    if branch_data.get(opt_str) is not None and not isinstance(
+                        branch_data[opt_str], str
+                    ):
+                        logger.warning(f"Branch '{branch_name}' has non-string '{opt_str}'")
+                        return False
 
             return True
         except Exception as e:  # noqa: BLE001 - validates untrusted on-disk cache data
@@ -253,9 +340,12 @@ class CacheService:
             return {}
 
         try:
-            # Acquire shared lock for reading
-            with open(self.cache_file) as f, self._acquire_cache_lock(f, operation="read"):
-                cache_data = json.load(f)
+            # Acquire shared lock on the dedicated lockfile for reading
+            with self._acquire_cache_lock(operation="read"):
+                if not self.cache_file.exists():
+                    return {}
+                with open(self.cache_file, encoding="utf-8") as f:
+                    cache_data = json.load(f)
 
             # Validate cache data
             if not self._validate_cache_data(cache_data):
@@ -285,74 +375,74 @@ class CacheService:
             main_branch: Name of the main branch
         """
         try:
-            # Load existing cache to preserve data for branches that still exist locally.
-            # Entries made against a different or rewritten main are dropped here too.
-            existing_cache = self.load_cache(main_branch)
-
             branch_states = self._get_current_branch_states()
-            current_local_branches = None if branch_states is None else set(branch_states)
-            if current_local_branches is not None:
-                before_count = len(existing_cache)
-                existing_cache = {
-                    branch_name: branch_data
-                    for branch_name, branch_data in existing_cache.items()
-                    if branch_name in current_local_branches
-                }
-                pruned_count = before_count - len(existing_cache)
-                if pruned_count:
-                    logger.debug(
-                        f"Pruned {pruned_count} cache entr{'y' if pruned_count == 1 else 'ies'} "
-                        "that no longer correspond to local branches"
+            current_branches = None if branch_states is None else set(branch_states)
+            main_tip_sha = self._main_tip(main_branch)
+
+            with self._acquire_cache_lock(operation="write"):
+                existing_cache: dict[str, dict] = {}
+                if self.cache_file.exists():
+                    try:
+                        with open(self.cache_file, encoding="utf-8") as f:
+                            raw = json.load(f)
+                        if self._validate_cache_data(raw) and self._main_still_contains(
+                            raw, main_branch
+                        ):
+                            existing_cache = raw.get("branches", {})
+                    except (OSError, json.JSONDecodeError):
+                        existing_cache = {}
+
+                if current_branches is not None:
+                    before_count = len(existing_cache)
+                    existing_cache = {
+                        branch_name: branch_data
+                        for branch_name, branch_data in existing_cache.items()
+                        if branch_name in current_branches
+                        or (not self.include_remote and branch_data.get("has_local") is False)
+                    }
+                    pruned_count = before_count - len(existing_cache)
+                    if pruned_count:
+                        logger.debug(
+                            f"Pruned {pruned_count} cache entr{'y' if pruned_count == 1 else 'ies'} "
+                            "that no longer correspond to current branches"
+                        )
+
+                for branch in branches:
+                    if current_branches is not None and branch.name not in current_branches:
+                        logger.debug(f"Skipping cache for non-current branch ref '{branch.name}'")
+                        continue
+
+                    state = branch_states.get(branch.name) if branch_states else None
+                    tip_sha = state.tip_sha if state else None
+                    remote_tip_sha = state.remote_tip_sha if state else None
+                    serialized = self._serialize_branch(
+                        branch, tip_sha, remote_tip_sha=remote_tip_sha
                     )
+                    # Never persist stable=True if we could not anchor tip_sha or main_tip_sha.
+                    if tip_sha is None or main_tip_sha is None:
+                        serialized["stable"] = False
+                    if serialized.get("last_commit_date") == "unknown":
+                        logger.debug(f"Skipping cache for branch '{branch.name}' with invalid date")
+                        continue
+                    existing_cache[branch.name] = serialized
 
-            # Update with all current branch rows. Skip anything outside refs/heads/* so
-            # custom refs or detached/orphaned metadata can never be persisted as branches.
-            for branch in branches:
-                if current_local_branches is not None and branch.name not in current_local_branches:
-                    logger.debug(f"Skipping cache for non-local branch ref '{branch.name}'")
-                    continue
+                logger.debug(f"Cached {len(existing_cache)} branches out of {len(branches)} total")
 
-                state = branch_states.get(branch.name) if branch_states else None
-                tip_sha = state.tip_sha if state else None
-                serialized = self._serialize_branch(branch, tip_sha)
-                # Skip if branch has invalid data
-                if serialized.get("last_commit_date") == "unknown":
-                    logger.debug(f"Skipping cache for branch '{branch.name}' with invalid date")
-                    continue
-                existing_cache[branch.name] = serialized
+                cache_data = {
+                    "repo_path": str(self.repo_path),
+                    "remote_name": self.remote_name,
+                    "main_branch": main_branch,
+                    "main_tip_sha": main_tip_sha,
+                    "last_updated": datetime.now(UTC).isoformat(),
+                    "branches": existing_cache,
+                }
 
-            logger.debug(f"Cached {len(existing_cache)} branches out of {len(branches)} total")
-
-            cache_data = {
-                "repo_path": str(self.repo_path),
-                "main_branch": main_branch,
-                "main_tip_sha": self._main_tip(main_branch),
-                "last_updated": datetime.now(UTC).isoformat(),
-                "branches": existing_cache,
-            }
-
-            # Atomic write: write to temp file, then rename
-            temp_file = self.cache_file.with_suffix(".tmp")
-            try:
-                # Acquire exclusive lock for writing
-                with open(temp_file, "w") as f, self._acquire_cache_lock(f, operation="write"):
-                    json.dump(cache_data, f, indent=2)
-                    f.flush()  # Ensure data is written to disk
-
-                # Atomic rename (POSIX systems guarantee atomicity)
-                temp_file.replace(self.cache_file)
+                self._atomic_write_json(cache_data)
 
                 stable_count = sum(1 for b in existing_cache.values() if b.get("stable", False))
                 logger.debug(
                     f"Saved cache with {len(existing_cache)} branches ({stable_count} stable)"
                 )
-            finally:
-                # Clean up temp file if it still exists
-                if temp_file.exists():
-                    try:
-                        temp_file.unlink()
-                    except OSError:
-                        logger.debug("Could not remove leftover temp cache file")
         except Exception as e:  # noqa: BLE001 - cache save must not crash the run
             logger.warning(f"Failed to save cache: {e}")
 
@@ -384,7 +474,13 @@ class CacheService:
         # are not promoted to stable during an upgrade.
         return not branch.pr_status.startswith("open")
 
-    def _serialize_branch(self, branch: BranchDetails, tip_sha: str | None = None) -> dict:
+    def _serialize_branch(
+        self,
+        branch: BranchDetails,
+        tip_sha: str | None = None,
+        *,
+        remote_tip_sha: str | None = None,
+    ) -> dict:
         """Convert BranchDetails to a cache-friendly dictionary.
 
         Args:
@@ -392,6 +488,7 @@ class CacheService:
             tip_sha: The branch's tip SHA at the time of caching. This is what lets
                 get_stale_branches() tell "still merged" from "was merged, then grew
                 new commits"; an entry without it is never reused.
+            remote_tip_sha: Remote-tracking tip SHA when the branch exists on remote.
 
         Returns:
             Dictionary representation of the branch
@@ -399,6 +496,7 @@ class CacheService:
         return {
             "name": branch.name,
             "tip_sha": tip_sha,
+            "remote_tip_sha": remote_tip_sha,
             "last_commit_date": branch.last_commit_date,
             "age_days": branch.age_days,
             "status": branch.status.value,
@@ -557,14 +655,15 @@ class CacheService:
                 stale_branches.append(branch_name)
                 continue
 
-            # If in cache but not stable, needs refresh
+            # If in cache but not stable or non-deserializable, needs refresh
             branch_data = cache[branch_name]
-            # Older versions marked merged rows stable even when status failed.
-            # Retry those rows too, without requiring a manual full refresh.
-            if not branch_data.get("stable", False) or "[ERROR]" in (
-                branch_data.get("notes") or ""
+            notes_val = branch_data.get("notes")
+            if (
+                not branch_data.get("stable", False)
+                or (isinstance(notes_val, str) and "[ERROR]" in notes_val)
+                or self.deserialize_branch(branch_data) is None
             ):
-                logger.debug(f"Branch '{branch_name}' is unstable, needs refresh")
+                logger.debug(f"Branch '{branch_name}' is unstable or unreadable, needs refresh")
                 stale_branches.append(branch_name)
                 continue
 
@@ -591,6 +690,16 @@ class CacheService:
                         f"(local={cached_has_local}, remote={cached_has_remote} -> "
                         f"local={current_state.has_local}, remote={current_state.has_remote}), "
                         "needs refresh"
+                    )
+                    stale_branches.append(branch_name)
+                    continue
+                if (
+                    current_state.has_remote
+                    and "remote_tip_sha" in branch_data
+                    and branch_data["remote_tip_sha"] != current_state.remote_tip_sha
+                ):
+                    logger.debug(
+                        f"Branch '{branch_name}' remote tip changed since caching, needs refresh"
                     )
                     stale_branches.append(branch_name)
                     continue
@@ -637,120 +746,40 @@ class CacheService:
             logger.warning(f"Failed to clear cache: {e}")
 
     def remove_branch_from_cache(self, branch_name: str) -> None:
-        """Remove a single branch from the cache.
-
-        Args:
-            branch_name: Name of the branch to remove from cache
-        """
-        try:
-            # Load existing cache
-            cache = self.load_cache()
-
-            # Check if branch exists in cache
-            if branch_name not in cache:
-                logger.debug(f"Branch '{branch_name}' not in cache, nothing to remove")
-                return
-
-            # Remove the branch
-            del cache[branch_name]
-            logger.debug(f"Removed branch '{branch_name}' from cache")
-
-            # Save updated cache back to disk
-            # We need to reconstruct the full cache structure for saving
-            if not self.cache_file.exists():
-                logger.debug("Cache file no longer exists, skipping save")
-                return
-
-            # Read the full cache data to preserve metadata
-            try:
-                with open(self.cache_file) as f, self._acquire_cache_lock(f, operation="read"):
-                    full_cache_data = json.load(f)
-            except (OSError, json.JSONDecodeError) as e:
-                logger.warning(f"Failed to read full cache data: {e}")
-                return
-
-            # Update the branches section
-            full_cache_data["branches"] = cache
-            full_cache_data["last_updated"] = datetime.now(UTC).isoformat()
-
-            # Atomic write: write to temp file, then rename
-            temp_file = self.cache_file.with_suffix(".tmp")
-            try:
-                with open(temp_file, "w") as f, self._acquire_cache_lock(f, operation="write"):
-                    json.dump(full_cache_data, f, indent=2)
-                    f.flush()
-
-                temp_file.replace(self.cache_file)
-                logger.debug(f"Cache updated, {len(cache)} branches remaining")
-            finally:
-                if temp_file.exists():
-                    try:
-                        temp_file.unlink()
-                    except OSError:
-                        logger.debug("Could not remove leftover temp cache file")
-        except Exception as e:  # noqa: BLE001 - cache update must not crash the run
-            logger.warning(f"Failed to remove branch '{branch_name}' from cache: {e}")
+        """Remove a single branch from the cache."""
+        self.remove_branches_from_cache([branch_name])
 
     def remove_branches_from_cache(self, branch_names: list[str]) -> None:
-        """Remove multiple branches from the cache in a single operation.
-
-        Args:
-            branch_names: List of branch names to remove from cache
-        """
+        """Remove multiple branches from the cache in a single locked read-modify-write."""
         if not branch_names:
             logger.debug("No branches to remove from cache")
             return
 
         try:
-            # Load existing cache
-            cache = self.load_cache()
-
-            # Remove all branches that exist in cache
-            removed_count = 0
-            for branch_name in branch_names:
-                if branch_name in cache:
-                    del cache[branch_name]
-                    removed_count += 1
-
-            if removed_count == 0:
-                logger.debug("No branches were in cache, nothing to remove")
-                return
-
-            logger.debug(f"Removing {removed_count} branch(es) from cache")
-
-            # Save updated cache back to disk
-            if not self.cache_file.exists():
-                logger.debug("Cache file no longer exists, skipping save")
-                return
-
-            # Read the full cache data to preserve metadata
-            try:
-                with open(self.cache_file) as f, self._acquire_cache_lock(f, operation="read"):
+            with self._acquire_cache_lock(operation="write"):
+                if not self.cache_file.exists():
+                    logger.debug("Cache file does not exist, skipping removal")
+                    return
+                with open(self.cache_file, encoding="utf-8") as f:
                     full_cache_data = json.load(f)
-            except (OSError, json.JSONDecodeError) as e:
-                logger.warning(f"Failed to read full cache data: {e}")
-                return
-
-            # Update the branches section
-            full_cache_data["branches"] = cache
-            full_cache_data["last_updated"] = datetime.now(UTC).isoformat()
-
-            # Atomic write: write to temp file, then rename
-            temp_file = self.cache_file.with_suffix(".tmp")
-            try:
-                with open(temp_file, "w") as f, self._acquire_cache_lock(f, operation="write"):
-                    json.dump(full_cache_data, f, indent=2)
-                    f.flush()
-
-                temp_file.replace(self.cache_file)
+                if not isinstance(full_cache_data, dict) or not isinstance(
+                    full_cache_data.get("branches"), dict
+                ):
+                    return
+                branches = full_cache_data["branches"]
+                removed_count = 0
+                for branch_name in branch_names:
+                    if branch_name in branches:
+                        del branches[branch_name]
+                        removed_count += 1
+                if removed_count == 0:
+                    logger.debug("No branches were in cache, nothing to remove")
+                    return
+                full_cache_data["last_updated"] = datetime.now(UTC).isoformat()
+                self._atomic_write_json(full_cache_data)
                 logger.debug(
-                    f"Cache updated after removing {removed_count} branches, {len(cache)} branches remaining"
+                    f"Cache updated after removing {removed_count} branch(es), "
+                    f"{len(branches)} remaining"
                 )
-            finally:
-                if temp_file.exists():
-                    try:
-                        temp_file.unlink()
-                    except OSError:
-                        logger.debug("Could not remove leftover temp cache file")
         except Exception as e:  # noqa: BLE001 - cache update must not crash the run
             logger.warning(f"Failed to remove branches from cache: {e}")

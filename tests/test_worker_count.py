@@ -51,7 +51,7 @@ def test_parallel_progress_updates_before_first_branch_finishes():
     release = Event()
     updates = []
 
-    def process(*args):
+    def process(*args, **kwargs):
         assert release.wait(timeout=5), "No heartbeat received while branch was running"
 
     def progress(update):
@@ -75,3 +75,41 @@ def test_parallel_progress_updates_before_first_branch_finishes():
     )
     assert updates[-1].current == 2
     assert updates[-1].percent == 100
+
+
+def test_cancel_stops_parallel_processing_promptly():
+    """Calling keeper.cancel() must abort queued parallel work without hanging."""
+    from threading import Event
+    from time import perf_counter
+
+    keeper = _keeper_with_workers(1, github_enabled=False)
+    keeper._cancel_event = Event()
+    keeper.debug_mode = False
+    started = Event()
+    release = Event()
+
+    def process(*args, **kwargs):
+        started.set()
+        release.wait(timeout=5)
+
+    keeper._process_single_branch = process
+
+    from threading import Thread
+
+    t0 = perf_counter()
+
+    def cancel_soon():
+        started.wait(timeout=2)
+        keeper.cancel()
+
+    canceller = Thread(target=cancel_soon, daemon=True)
+    canceller.start()
+    try:
+        keeper._process_branches_parallel(
+            [f"branch-{i}" for i in range(50)], "all", None, None, None
+        )
+    finally:
+        release.set()
+        canceller.join(timeout=2)
+
+    assert perf_counter() - t0 < 2.0

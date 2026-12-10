@@ -85,11 +85,18 @@ class MergeDetector:
         self._merge_detection_info: dict[str, dict[str, Any]] = {}
         self._merge_info_lock = Lock()
         # (patch-id, diff length) per first-parent commit on main, shared by every
-        # branch checked in this run. These depend only on the commit and the fixed
-        # diff flags, so recomputing them per branch made squash detection
-        # O(branches x main commits) - the dominant cost on large repos.
+        # branch checked in this run.
         self._main_commit_signatures: dict[str, tuple[str | None, int]] = {}
         self._signature_lock = Lock()
+        # Batched commit_sha -> verbatim patch-id populated by a single
+        # `git log --first-parent -p | git patch-id --verbatim` pipeline.
+        self._main_commit_patch_ids: dict[str, str] = {}
+        self._batch_patch_windows: set[tuple[str, int]] = set()
+        self._batch_patch_lock = Lock()
+        # Set of fully-qualified refs reachable from main, keyed by main's tip SHA.
+        # Populated in one `git for-each-ref --merged=<main>` call.
+        self._merged_refs: dict[str, set[str]] = {}
+        self._merged_refs_lock = Lock()
         # SHAs on main's first-parent line, keyed by main's tip so it is rebuilt when
         # main moves. Used only by the remote-only unstarted path; built lazily so
         # repos without remote-only branches never pay for the walk.
@@ -143,6 +150,12 @@ class MergeDetector:
             self._remote_history_unverifiable.clear()
         with self._merge_info_lock:
             self._merge_detection_info.clear()
+        with self._merged_refs_lock:
+            self._merged_refs.clear()
+        with self._first_parent_lock:
+            self._main_first_parent.clear()
+        with self._batch_patch_lock:
+            self._batch_patch_windows.clear()
 
     def _increment_stat(self, method: str):
         """Thread-safe stats increment."""
@@ -189,7 +202,8 @@ class MergeDetector:
         try:
             repo = self._get_repo()
             rev = self.refs.resolve(branch_name, repo, refresh=True)
-            main_tip = repo.refs[main_branch].commit
+            main_rev = self.refs.resolve(main_branch, repo)
+            main_tip = repo.commit(main_rev)
             matched = repo.commit(matched_commit)
             if not repo.is_ancestor(matched, main_tip):
                 logger.debug(
@@ -198,12 +212,14 @@ class MergeDetector:
                 )
                 return False
 
-            merge_bases = repo.merge_base(main_branch, rev)
+            merge_bases = repo.merge_base(main_rev, rev)
             if not merge_bases:
                 return False
             branch_diff = repo.git.diff(
-                f"{merge_bases[0].hexsha}..{rev}",
+                "--no-ext-diff",
                 "--no-color",
+                f"{merge_bases[0].hexsha}..{rev}",
+                "--",
             )
             branch_patch_id = self._patch_id_for_diff(branch_diff)
             matched_patch_id = self._patch_id_for_diff(self._commit_diff(repo, matched.hexsha))
@@ -250,6 +266,11 @@ class MergeDetector:
         """
         if not diff.strip():
             return None
+        # GitPython's repo.git.diff/show strips the trailing newline, whereas
+        # `git log -p | git patch-id --verbatim` preserves it. Normalize so both
+        # paths produce identical `--verbatim` patch-ids.
+        if not diff.endswith("\n"):
+            diff = f"{diff}\n"
 
         try:
             result = subprocess.run(
@@ -286,6 +307,92 @@ class MergeDetector:
             "--format=",
         )
 
+    def _batch_patch_ids_for_log(self, log_args: list[str]) -> dict[str, str] | None:
+        """Run one `git log -p | git patch-id --verbatim` pipeline -> {commit_sha: patch_id}."""
+        log_proc: subprocess.Popen[bytes] | None = None
+        patch_proc: subprocess.Popen[bytes] | None = None
+        try:
+            log_proc = subprocess.Popen(
+                ["git", "log", "--no-ext-diff", "--no-color", "-p", *log_args],
+                cwd=self.repo_path,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            patch_proc = subprocess.Popen(
+                ["git", "patch-id", "--verbatim"],
+                cwd=self.repo_path,
+                stdin=log_proc.stdout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if log_proc.stdout is not None:
+                log_proc.stdout.close()
+            stdout_bytes, _ = patch_proc.communicate()
+            log_proc.wait()
+            if patch_proc.returncode != 0 or log_proc.returncode != 0:
+                return None
+            result: dict[str, str] = {}
+            for line in stdout_bytes.decode("utf-8", errors="replace").splitlines():
+                parts = line.split()
+                if len(parts) >= 2:
+                    patch_id, commit_sha = parts[0], parts[1]
+                    result[commit_sha] = patch_id
+            return result
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.debug(f"[patch-id] Batched pipeline failed: {e}")
+            return None
+        finally:
+            for proc in (patch_proc, log_proc):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    def _ensure_main_patch_ids(self, repo, main_rev: str, scan_limit: int) -> bool:
+        """Populate verbatim patch-ids for main's first-parent window once (single-flight)."""
+        try:
+            main_sha = repo.commit(main_rev).hexsha
+        except GIT_ERRORS:
+            return False
+
+        key = (main_sha, scan_limit)
+        with self._batch_patch_lock:
+            if key in self._batch_patch_windows:
+                return True
+            batched = self._batch_patch_ids_for_log(
+                ["--first-parent", f"-n{scan_limit}", main_sha, "--"]
+            )
+            if batched is None:
+                return False
+            self._main_commit_patch_ids.update(batched)
+            self._batch_patch_windows.add(key)
+            return True
+
+    def _merged_refs_for_main(self, repo, main_rev: str) -> set[str] | None:
+        """Return all local and selected-remote full refs reachable from main (single-flight)."""
+        try:
+            main_sha = repo.commit(main_rev).hexsha
+        except GIT_ERRORS:
+            return None
+
+        with self._merged_refs_lock:
+            cached = self._merged_refs.get(main_sha)
+            if cached is not None:
+                return cached
+            try:
+                output = repo.git.for_each_ref(
+                    f"--merged={main_sha}",
+                    "--format=%(refname)",
+                    "refs/heads",
+                    f"refs/remotes/{self.refs.remote_name}",
+                )
+            except GIT_ERRORS:
+                return None
+            if not isinstance(output, str):
+                return None
+            refs = {line.strip() for line in output.splitlines() if line.strip()}
+            self._merged_refs[main_sha] = refs
+            return refs
+
     def _main_commit_signature(self, repo, commit_sha: str) -> tuple[str | None, int]:
         """Return (patch-id, diff length) for a commit on main, computed once per run.
 
@@ -317,7 +424,8 @@ class MergeDetector:
         """Get the current SHA of the main branch."""
         try:
             repo = self._get_repo()
-            return repo.refs[main_branch].commit.hexsha
+            main_rev = self.refs.resolve(main_branch, repo)
+            return repo.commit(main_rev).hexsha
         except GIT_ERRORS as e:
             logger.debug(f"Error getting main branch SHA: {e}")
             return ""
@@ -330,7 +438,8 @@ class MergeDetector:
 
         with self._cache_lock:
             cached_sha = self._main_branch_sha_cache.get(main_branch)
-            if cached_sha and cached_sha != current_sha:
+            changed = bool(cached_sha and cached_sha != current_sha)
+            if changed and cached_sha is not None:
                 # Main branch has changed, invalidate all cached merge statuses
                 logger.debug(
                     f"Main branch {main_branch} changed ({cached_sha[:7]} -> {current_sha[:7]}), invalidating cache"
@@ -338,6 +447,14 @@ class MergeDetector:
                 self._merge_status_cache.clear()
             # Update cached SHA
             self._main_branch_sha_cache[main_branch] = current_sha
+
+        if changed:
+            with self._squash_lock:
+                self._likely_squash_merged.clear()
+            with self._partial_lock:
+                self._partial_merge.clear()
+            with self._merge_info_lock:
+                self._merge_detection_info.clear()
 
     def is_tag(self, ref_name: str) -> bool:
         """Check if a reference is a tag."""
@@ -352,7 +469,9 @@ class MergeDetector:
 
     def get_merge_stats(self) -> str:
         """Get a summary of which methods detected merges."""
-        total = sum(self.merge_detection_stats.values())
+        with self._stats_lock:
+            snapshot = dict(self.merge_detection_stats)
+        total = sum(snapshot.values())
         if total == 0:
             return "No merges detected"
 
@@ -363,7 +482,7 @@ class MergeDetector:
             "squash_diff": "Squash (combined patch-id)",
         }
 
-        for method, count in self.merge_detection_stats.items():
+        for method, count in snapshot.items():
             if count > 0:
                 stats.append(f"{method_names[method]}: {count}")
 
@@ -403,8 +522,12 @@ class MergeDetector:
             self._partial_merge.pop(branch_name, None)
 
         try:
-            # Skip if it's a tag
-            if self.is_tag(branch_name):
+            # Skip only when the name is a pure tag (not a local or remote branch).
+            # Refs are fully qualified below, so a branch sharing a name with a tag
+            # (e.g. `v1.0`) is resolved as a branch rather than shadowed or skipped.
+            if not (
+                self.refs.has_local(branch_name) or self.refs.has_remote(branch_name)
+            ) and self.is_tag(branch_name):
                 logger.debug(f"Skipping tag: {branch_name}")
                 self._set_merge_detection_info(
                     branch_name, self._default_merge_detection_info("tag")
@@ -454,9 +577,8 @@ class MergeDetector:
         main_sha = repo.rev_parse(main_branch).hexsha
         with self._first_parent_lock:
             cached = self._main_first_parent.get(main_sha)
-        if cached is None:
-            cached = set(repo.git.rev_list("--first-parent", main_branch).split())
-            with self._first_parent_lock:
+            if cached is None:
+                cached = set(repo.git.rev_list("--first-parent", main_branch, "--").split())
                 self._main_first_parent[main_sha] = cached
         return repo.rev_parse(rev).hexsha in cached
 
@@ -508,11 +630,17 @@ class MergeDetector:
         try:
             repo = self._get_repo()
             rev = self.refs.resolve(branch_name, repo)
-            count = repo.git.rev_list("--count", f"{main_branch}..{rev}").strip()
-            if int(count) != 0:
-                return False
+            main_rev = self.refs.resolve(main_branch, repo)
+            merged_refs = self._merged_refs_for_main(repo, main_rev)
+            if merged_refs is not None:
+                if rev not in merged_refs:
+                    return False
+            else:
+                count = repo.git.rev_list("--count", f"{main_rev}..{rev}", "--").strip()
+                if int(count) != 0:
+                    return False
 
-            if rev != branch_name:
+            if self.refs.is_remote_only(branch_name, repo):
                 # Content reachability does not prove when the branch *name* was
                 # created. Record that uncertainty for both outcomes below.
                 with self._remote_history_lock:
@@ -521,7 +649,7 @@ class MergeDetector:
                 # Off main's first-parent line means a merge commit put the content
                 # there. Report that reachability result as merged, while the note
                 # above keeps branch-name provenance explicitly uncertain.
-                if not self._is_on_main_first_parent(repo, main_branch, rev):
+                if not self._is_on_main_first_parent(repo, main_rev, rev):
                     logger.debug(
                         f"[unstarted] {branch_name} is remote-only but off main's "
                         "first-parent line; its tip reached main via a merge commit, "
@@ -539,7 +667,7 @@ class MergeDetector:
                 return True
 
             # %gs is the reflog subject, newest first.
-            reflog = repo.git.reflog("show", "--format=%gs", branch_name).strip()
+            reflog = repo.git.reflog("show", "--format=%gs", rev, "--").strip()
             remote_names = [remote.name for remote in repo.remotes]
         except (*GIT_ERRORS, ValueError) as e:
             logger.debug(f"[unstarted] Error for {branch_name}: {e}")
@@ -590,9 +718,19 @@ class MergeDetector:
         logger.debug("[reachable] Checking if branch tip is an ancestor of main...")
         try:
             repo = self._get_repo()
-            branch_tip = repo.refs[self.refs.resolve(branch_name, repo)].commit
-            main_tip = repo.refs[main_branch].commit
-            if repo.is_ancestor(branch_tip, main_tip):
+            rev = self.refs.resolve(branch_name, repo)
+            main_rev = self.refs.resolve(main_branch, repo)
+            merged_refs = self._merged_refs_for_main(repo, main_rev)
+            if merged_refs is not None:
+                is_reachable = rev in merged_refs
+                state = self.refs.snapshot(repo).get(branch_name)
+                branch_tip_sha = state.tip_sha if state is not None else repo.commit(rev).hexsha
+            else:
+                branch_tip = repo.commit(rev)
+                main_tip = repo.commit(main_rev)
+                is_reachable = repo.is_ancestor(branch_tip, main_tip)
+                branch_tip_sha = branch_tip.hexsha
+            if is_reachable:
                 logger.debug(f"[reachable] {branch_name} tip is reachable from {main_branch}")
                 self._set_merge_detection_info(
                     branch_name,
@@ -600,7 +738,7 @@ class MergeDetector:
                         "merged": True,
                         "method": "reachable",
                         "confidence": "exact",
-                        "matched_commit": branch_tip.hexsha,
+                        "matched_commit": branch_tip_sha,
                         "searched_commits": 0,
                         "scan_limit": None,
                         "truncated": False,
@@ -625,16 +763,44 @@ class MergeDetector:
         logger.debug("[patch-equivalent] Checking via git cherry (patch-id)...")
         try:
             repo = self._get_repo()
+            main_rev = self.refs.resolve(main_branch, repo)
+            rev = self.refs.resolve(branch_name, repo)
+
+            # `git cherry` silently skips merge commits (--no-merges). If the branch
+            # contains merge commits (which may carry conflict resolutions or manual
+            # edits), do not accept git cherry as merge proof.
+            merge_count = int(
+                repo.git.rev_list("--merges", "--count", f"{main_rev}..{rev}", "--").strip()
+            )
+            if merge_count > 0:
+                logger.debug(
+                    f"[patch-equivalent] Skipping git cherry for {branch_name}: "
+                    f"{merge_count} merge commit(s) in range"
+                )
+                return False
+
             # `git cherry <upstream> <head>`: one line per commit in head not reachable
             # from upstream, prefixed '-' (a patch-equivalent commit exists in upstream)
             # or '+' (no equivalent). All '-' => every unique commit is already applied.
-            output = repo.git.cherry(main_branch, self.refs.resolve(branch_name, repo)).strip()
+            output = repo.git.cherry(main_rev, rev).strip()
             if not output:
                 # No commits unique to the branch - the reachable case, which is owned
                 # by _check_reachable. Don't double-count it here.
                 return False
             lines = [line for line in output.splitlines() if line.strip()]
             if lines and all(line.startswith("-") for line in lines):
+                # `git cherry` strips all whitespace when hashing patches, so a
+                # whitespace-only behavioral change (e.g. Python/YAML re-indent) can
+                # falsely match. Confirm each commit's whitespace-preserving
+                # `--verbatim` patch-id exists in main before declaring MERGED.
+                branch_shas = [line.split()[1] for line in lines if len(line.split()) >= 2]
+                if not self._verify_commits_verbatim_in_main(repo, branch_shas, main_rev, rev):
+                    logger.debug(
+                        f"[patch-equivalent] git cherry matched {branch_name}, but "
+                        "verbatim patch-ids did not match (whitespace difference); not merged"
+                    )
+                    return False
+
                 logger.debug(
                     f"[patch-equivalent] all {len(lines)} unique commit(s) of "
                     f"{branch_name} are applied to {main_branch}"
@@ -667,8 +833,59 @@ class MergeDetector:
                 )
                 with self._partial_lock:
                     self._partial_merge[branch_name] = (landed, len(lines))
-        except GIT_ERRORS as e:
+        except (*GIT_ERRORS, ValueError) as e:
             logger.debug(f"[patch-equivalent] Error: {e}")
+
+        return False
+
+    def _verify_commits_verbatim_in_main(
+        self, repo, branch_shas: list[str], main_rev: str, rev: str
+    ) -> bool:
+        """Confirm every non-empty branch commit has a verbatim patch-id match in main."""
+        if not branch_shas:
+            return False
+
+        needed_ids: set[str] = set()
+        for sha in branch_shas:
+            diff = self._commit_diff(repo, sha)
+            if not diff.strip():
+                continue
+            patch_id = self._patch_id_for_diff(diff)
+            if not patch_id:
+                return False
+            needed_ids.add(patch_id)
+
+        if not needed_ids:
+            return True
+
+        merge_bases = repo.merge_base(main_rev, rev)
+        if not merge_bases:
+            return False
+        base_sha = merge_bases[0].hexsha
+
+        scan_limit = max(self._get_squash_scan_limit(), 2000)
+        batched = self._batch_patch_ids_for_log(
+            ["--no-merges", f"-n{scan_limit}", f"{base_sha}..{main_rev}", "--"]
+        )
+        if batched is not None:
+            available_ids = set(batched.values())
+            return needed_ids.issubset(available_ids)
+
+        rev_list = repo.git.rev_list(
+            "--no-merges",
+            f"--max-count={scan_limit}",
+            f"{base_sha}..{main_rev}",
+            "--",
+        ).strip()
+        for main_sha in rev_list.splitlines():
+            main_sha = main_sha.strip()
+            if not main_sha:
+                continue
+            commit_patch_id, _ = self._main_commit_signature(repo, main_sha)
+            if commit_patch_id and commit_patch_id in needed_ids:
+                needed_ids.discard(commit_patch_id)
+                if not needed_ids:
+                    return True
 
         return False
 
@@ -687,18 +904,18 @@ class MergeDetector:
         try:
             repo = self._get_repo()
             rev = self.refs.resolve(branch_name, repo)
-            branch_commits = list(repo.iter_commits(f"{main_branch}..{rev}"))
-            if not branch_commits:
-                return False
+            main_rev = self.refs.resolve(main_branch, repo)
 
-            merge_bases = repo.merge_base(main_branch, rev)
+            merge_bases = repo.merge_base(main_rev, rev)
             if not merge_bases:
                 return False
             base_sha = merge_bases[0].hexsha
 
             branch_diff = repo.git.diff(
-                f"{base_sha}..{rev}",
+                "--no-ext-diff",
                 "--no-color",
+                f"{base_sha}..{rev}",
+                "--",
             )
             if not branch_diff:
                 return False
@@ -710,7 +927,8 @@ class MergeDetector:
             rev_list = repo.git.rev_list(
                 "--first-parent",
                 f"--max-count={scan_limit + 1}",
-                f"{base_sha}..{main_branch}",
+                f"{base_sha}..{main_rev}",
+                "--",
             ).strip()
             candidate_shas = [line for line in rev_list.splitlines() if line.strip()]
             truncated = len(candidate_shas) > scan_limit
@@ -718,10 +936,15 @@ class MergeDetector:
 
             advisory_info: dict[str, Any] | None = None
 
-            # Pass 1 - exact patch-id match. Signatures are memoised across branches,
-            # so a given main commit is read at most once per run.
+            # Pass 1 - exact patch-id match. Pre-populate main's first-parent patch-ids
+            # in a single `git log -p | git patch-id --verbatim` pipeline so all branches
+            # share one O(1)-lookup table instead of spawning 500x2 subprocesses each.
+            use_batched = self._ensure_main_patch_ids(repo, main_rev, scan_limit)
             for searched_count, commit_sha in enumerate(candidate_shas, start=1):
-                commit_patch_id, _ = self._main_commit_signature(repo, commit_sha)
+                if use_batched:
+                    commit_patch_id = self._main_commit_patch_ids.get(commit_sha)
+                else:
+                    commit_patch_id, _ = self._main_commit_signature(repo, commit_sha)
                 if commit_patch_id and branch_patch_id == commit_patch_id:
                     logger.debug(f"[squash-patch-id] Found squash merge in commit {commit_sha[:7]}")
                     self._set_merge_detection_info(

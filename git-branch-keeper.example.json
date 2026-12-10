@@ -8,5 +8,5 @@
         "hotfix/*"
     ],
     "stale_days": 30,
-    "github_token": "your-github-token-here"
+    "github_token": null
 }

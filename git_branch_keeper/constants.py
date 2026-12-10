@@ -74,17 +74,20 @@ TUI_COLORS = {
 }
 
 
-# Legend text for CLI summary
+# Legend text for TUI help modal
 LEGEND_TEXT = """
 Legend:
-✓ = Has remote branch     ✗ = Local only
-@ = Current branch        W = Has worktree(s)
-⊢ = Is a worktree         M = Modified files
-U = Untracked files       S = Staged files
-⚠ = Status unknown (press i for error details)
+Mark:     ✓ = Marked for deletion   ✓! = Force-marked
+Location: local = Local only        both = Local + remote
+          remote = Remote only (press d or use --remote)
+Branch:   * = Current branch        W = Has worktree(s)
+          ⊢ = Worktree row          M = Modified files
+          U = Untracked files       S = Staged files
+          ⚠ = Status unknown (press i for details)
 
 Colors:
-Red = Will be deleted
-Yellow = Has issues (can't delete)
+Green = Active branch
+Red = Eligible for cleanup
+Yellow = Blocked (has issues or uncommitted work)
 Cyan = Protected branch
 """

@@ -31,3 +31,31 @@ def test_tui_pr_text_carries_native_link_and_click_action() -> None:
     assert isinstance(pr_text.style, Style)
     assert pr_text.style.link == url
     assert pr_text.style.meta["@click"] == ("app.open_pr", (url,))
+
+
+def test_github_url_parsing_strips_credentials_and_handles_ssh_aliases() -> None:
+    from git_branch_keeper.utils.remotes import github_base_url_from_remote, parse_github_repo
+
+    assert (
+        github_base_url_from_remote(
+            "https://x-access-token:ghp_SECRET@github.com/org/my.github.io.git"
+        )
+        == "https://github.com/org/my.github.io"
+    )
+    assert parse_github_repo("git@github.com-work:org/repo.git") == "org/repo"
+    assert (
+        github_base_url_from_remote("ssh://git@github.com/org/repo.git")
+        == "https://github.com/org/repo"
+    )
+    assert parse_github_repo("file:///etc/passwd#github.com") is None
+    assert parse_github_repo("https://evil.com/github.com/org/repo") is None
+
+
+def test_format_pr_link_rejects_non_http_and_escapes_markup() -> None:
+    from rich.text import Text
+
+    assert format_pr_link("42", "file:///etc/passwd") == "#42"
+    escaped = format_pr_link("42][/]", "https://github.com/acme/repo")
+    rendered = Text.from_markup(escaped)
+    assert rendered.plain == "#42][/]"
+    assert "%5D" in escaped

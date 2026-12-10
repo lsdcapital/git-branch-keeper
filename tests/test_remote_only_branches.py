@@ -127,7 +127,7 @@ def test_resolver_maps_remote_only_name_to_remote_rev(repo_with_remote):
     assert refs.has_local("feat/gone") is False
     assert refs.has_remote("feat/gone") is True
     assert refs.is_remote_only("feat/gone") is True
-    assert refs.resolve("feat/gone") == "origin/feat/gone"
+    assert refs.resolve("feat/gone") == "refs/remotes/origin/feat/gone"
 
 
 def test_resolver_prefers_local_head_when_both_exist(repo_with_remote):
@@ -142,7 +142,7 @@ def test_resolver_prefers_local_head_when_both_exist(repo_with_remote):
 
     assert refs.has_local("feat/both") is True
     assert refs.has_remote("feat/both") is True
-    assert refs.resolve("feat/both") == "feat/both"
+    assert refs.resolve("feat/both") == "refs/heads/feat/both"
 
 
 def test_resolver_excludes_head_pointer(repo_with_remote):
@@ -170,10 +170,10 @@ def test_resolver_reuses_one_snapshot_until_refresh(repo_with_remote):
     refs = BranchRefResolver(path)
 
     with patch.object(refs, "_scan", wraps=refs._scan) as scan:
-        assert refs.resolve("feat/gone") == "origin/feat/gone"
+        assert refs.resolve("feat/gone") == "refs/remotes/origin/feat/gone"
         assert refs.has_remote("feat/gone") is True
         assert refs.has_local("feat/gone") is False
-        assert refs.resolve("feat/gone") == "origin/feat/gone"
+        assert refs.resolve("feat/gone") == "refs/remotes/origin/feat/gone"
 
     assert scan.call_count == 1
 
@@ -1076,9 +1076,10 @@ def test_rejected_remote_push_is_partial_success_not_failure(repo_with_remote, b
 
     assert keeper.git_service.delete_branch(branch, delete_remote=True) is True
 
-    out = " ".join(capsys.readouterr().out.split())
-    assert "rejected by policy hook" in out
-    assert "is protected" not in out
+    warning = keeper.git_service.last_deletion_warning or ""
+    assert "rejected by policy hook" in warning
+    assert "is protected" not in warning
+    assert capsys.readouterr().out == ""
     assert branch not in [h.name for h in repo.heads]
     assert f"origin/{branch}" in [r.name for r in repo.remote("origin").refs]
     entry = keeper.git_service.deletion_journal.deletions()[-1]

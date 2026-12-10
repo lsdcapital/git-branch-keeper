@@ -13,6 +13,7 @@ from git_branch_keeper.exceptions import GIT_ERRORS
 from git_branch_keeper.models.branch import SyncStatus
 from git_branch_keeper.services.git.refs import BranchRefResolver
 from git_branch_keeper.services.git.worktrees import WorktreeService
+from git_branch_keeper.utils.git_status import parse_git_status_porcelain
 from git_branch_keeper.utils.logging import get_logger
 from git_branch_keeper.utils.patterns import is_protected_name
 
@@ -54,7 +55,6 @@ class BranchQueries:
         self.remote_name = remote_name
         self.worktree_service = worktree_service or WorktreeService(repo_path)
         self.refs = ref_resolver or BranchRefResolver(repo_path, remote_name)
-        self.in_git_operation = False
 
         logger.debug("Branch queries service initialized")
 
@@ -75,9 +75,12 @@ class BranchQueries:
         For a remote-only branch this is the remote-tracking tip, which is what the
         cache must key on: it is the only tip that exists, and it moves on fetch.
         """
+        state = self.refs.snapshot().get(branch_name)
+        if state and state.tip_sha:
+            return state.tip_sha
         try:
             repo = self._get_repo()
-            return repo.refs[self.refs.resolve(branch_name, repo)].commit.hexsha
+            return repo.commit(self.refs.resolve(branch_name, repo)).hexsha
         except GIT_ERRORS as e:
             logger.debug(f"Error getting branch tip SHA for {branch_name}: {e}")
             return None
@@ -88,9 +91,13 @@ class BranchQueries:
 
     def get_branch_age(self, branch_name: str) -> int:
         """Get age of branch in calendar days."""
+        state = self.refs.snapshot().get(branch_name)
+        if state and state.committed_date is not None:
+            commit_date = datetime.fromtimestamp(state.committed_date, tz=UTC).date()
+            return (datetime.now(UTC).date() - commit_date).days
         try:
             repo = self._get_repo()
-            commit = repo.refs[self.refs.resolve(branch_name, repo)].commit
+            commit = repo.commit(self.refs.resolve(branch_name, repo))
             commit_time = datetime.fromtimestamp(commit.committed_date, tz=UTC)
             now = datetime.now(UTC)
 
@@ -104,15 +111,21 @@ class BranchQueries:
             logger.debug(f"Error getting branch age for {branch_name}: {e}")
             return 0
 
-    def get_branch_sync_status(self, branch_name: str, main_branch: str) -> str:
+    def get_branch_sync_status(
+        self, branch_name: str, main_branch: str, *, skip_merge_check: bool = False
+    ) -> str:
         """Get sync status of branch with remote."""
         try:
             repo = self._get_repo()
 
             # Main and protected branches are never merge candidates - only report
             # how they compare with the remote. Main cannot be merged into itself.
-            if branch_name == main_branch or is_protected_name(
-                branch_name, self.config.get("protected_branches", ["main", "master"])
+            if (
+                skip_merge_check
+                or branch_name == main_branch
+                or is_protected_name(
+                    branch_name, self.config.get("protected_branches", ["main", "master"])
+                )
             ):
                 return self._remote_sync_status(repo, branch_name)
 
@@ -143,9 +156,33 @@ class BranchQueries:
         if not self.refs.has_local(branch_name, repo):
             return SyncStatus.REMOTE_ONLY.value
 
-        remote_ref = f"{self.remote_name}/{branch_name}"
-        ahead = list(repo.iter_commits(f"{remote_ref}..{branch_name}"))
-        behind = list(repo.iter_commits(f"{branch_name}..{remote_ref}"))
+        local_ref = f"refs/heads/{branch_name}"
+        remote_ref = f"refs/remotes/{self.remote_name}/{branch_name}"
+        # Fast path: when tips are identical in snapshot, no git subprocess needed.
+        state = self.refs.snapshot(repo).get(branch_name)
+        if state and state.has_local and state.has_remote and state.tip_sha == state.remote_tip_sha:
+            return SyncStatus.SYNCED.value
+
+        try:
+            counts = repo.git.rev_list(
+                "--left-right", "--count", f"{remote_ref}...{local_ref}", "--"
+            ).strip()
+            parts = counts.split()
+            if len(parts) == 2:
+                behind_count = int(parts[0])
+                ahead_count = int(parts[1])
+                if ahead_count and behind_count:
+                    return SyncStatus.DIVERGED.value
+                if ahead_count:
+                    return f"ahead {ahead_count}"
+                if behind_count:
+                    return f"behind {behind_count}"
+                return SyncStatus.SYNCED.value
+        except (*GIT_ERRORS, ValueError):
+            pass
+
+        ahead = list(repo.iter_commits(f"{remote_ref}..{local_ref}"))
+        behind = list(repo.iter_commits(f"{local_ref}..{remote_ref}"))
 
         if ahead and behind:
             return SyncStatus.DIVERGED.value
@@ -158,9 +195,12 @@ class BranchQueries:
 
     def get_last_commit_at(self, branch_name: str) -> str:
         """Get the full timestamp of the last commit on a branch."""
+        state = self.refs.snapshot().get(branch_name)
+        if state and state.committed_date is not None:
+            return datetime.fromtimestamp(state.committed_date, tz=UTC).isoformat()
         try:
             repo = self._get_repo()
-            commit = repo.refs[self.refs.resolve(branch_name, repo)].commit
+            commit = repo.commit(self.refs.resolve(branch_name, repo))
             return commit.committed_datetime.isoformat()
         except GIT_ERRORS as e:
             logger.debug(f"Error getting last commit timestamp for {branch_name}: {e}")
@@ -168,9 +208,12 @@ class BranchQueries:
 
     def get_last_commit_date(self, branch_name: str) -> str:
         """Get the date of the last commit on a branch."""
+        state = self.refs.snapshot().get(branch_name)
+        if state and state.committed_date is not None:
+            return datetime.fromtimestamp(state.committed_date, tz=UTC).strftime("%Y-%m-%d")
         try:
             repo = self._get_repo()
-            commit = repo.refs[self.refs.resolve(branch_name, repo)].commit
+            commit = repo.commit(self.refs.resolve(branch_name, repo))
             dt = datetime.fromtimestamp(commit.committed_date, tz=UTC)
             return dt.strftime("%Y-%m-%d")
         except GIT_ERRORS as e:
@@ -187,7 +230,6 @@ class BranchQueries:
             dict with keys: modified, untracked, staged (all bool)
             On error: dict with key 'error' containing error message
         """
-        self.in_git_operation = True
         try:
             repo = self._get_repo()
 
@@ -226,40 +268,7 @@ class BranchQueries:
             if is_current:
                 logger.debug(f"Checking current branch {branch_name} directly")
                 status = repo.git.status("--porcelain")
-
-                # Parse porcelain format: XY filename
-                # X = index status (first char), Y = working tree status (second char)
-                has_modified = False
-                has_untracked = False
-                has_staged = False
-
-                for line in status.split("\n"):
-                    if not line:
-                        continue
-                    if len(line) < 2:
-                        continue
-
-                    index_status = line[0]  # Staged changes
-                    worktree_status = line[1]  # Working tree changes
-
-                    # Untracked files
-                    if line.startswith("??"):
-                        has_untracked = True
-                        continue
-
-                    # Check for staged changes (index status is not space)
-                    if index_status != " ":
-                        has_staged = True
-
-                    # Check for working tree changes (worktree status is not space)
-                    if worktree_status != " ":
-                        has_modified = True
-
-                return {
-                    "modified": has_modified,
-                    "untracked": has_untracked,
-                    "staged": has_staged,
-                }
+                return parse_git_status_porcelain(status)
             # Uncommitted changes belong to an existing working tree, not a ref.
             # Checking out an otherwise unused branch just to run status copies
             # the entire tree and can trigger checkout hooks/filters unnecessarily.
@@ -285,8 +294,6 @@ class BranchQueries:
             logger.warning(f"Could not check branch status for {branch_name}: {error_msg}")
             # Return error info instead of raising
             return {"error": f"Status check failed: {error_msg}"}
-        finally:
-            self.in_git_operation = False
 
     def get_file_status_detailed(
         self, branch_name: str | None = None, worktree_path: str | None = None
@@ -464,12 +471,18 @@ class BranchQueries:
 
             # Get commits on branch not on main
             rev = self.refs.resolve(branch_name, repo)
+            main_rev = self.refs.resolve(main_branch, repo)
             commits = []
-            for commit in repo.iter_commits(f"{main_branch}..{rev}", max_count=limit):
+            for commit in repo.iter_commits(f"{main_rev}..{rev}", max_count=limit):
+                raw_msg = (
+                    commit.message
+                    if isinstance(commit.message, str)
+                    else commit.message.decode("utf-8", errors="ignore")
+                )
                 commits.append(
                     {
                         "sha": commit.hexsha[:7],
-                        "message": commit.message.strip().split("\n")[0],  # First line only
+                        "message": raw_msg.strip().split("\n")[0],  # First line only
                         "author": commit.author.name,
                         "date": datetime.fromtimestamp(commit.committed_date, tz=UTC).strftime(
                             "%Y-%m-%d %H:%M"
@@ -508,7 +521,8 @@ class BranchQueries:
                 rf"^Merge pull request #\d+ from [^:\s]+:{name}{end}",
             ]
 
-            for commit in repo.iter_commits(main_branch, max_count=200):
+            main_rev = self.refs.resolve(main_branch, repo)
+            for commit in repo.iter_commits(main_rev, max_count=200):
                 message = (
                     commit.message
                     if isinstance(commit.message, str)
@@ -549,11 +563,12 @@ class BranchQueries:
         try:
             repo = self._get_repo()
             rev = self.refs.resolve(branch_name, repo)
-            ahead = sum(1 for _ in repo.iter_commits(f"{main_branch}..{rev}"))
-            behind = sum(1 for _ in repo.iter_commits(f"{rev}..{main_branch}"))
+            main_rev = self.refs.resolve(main_branch, repo)
+            ahead = sum(1 for _ in repo.iter_commits(f"{main_rev}..{rev}"))
+            behind = sum(1 for _ in repo.iter_commits(f"{rev}..{main_rev}"))
 
             try:
-                repo.git.merge_base("--is-ancestor", rev, main_branch)
+                repo.git.merge_base("--is-ancestor", rev, main_rev)
                 tip_reachable_from_main = True
             except git.exc.GitCommandError as e:
                 if getattr(e, "status", None) == 1:
@@ -568,9 +583,13 @@ class BranchQueries:
                 "tip_reachable_from_main": tip_reachable_from_main,
             }
 
-            merge_base = repo.git.merge_base(rev, main_branch).strip()
-            if merge_base:
-                comparison["merge_base"] = merge_base
+            try:
+                merge_base = repo.git.merge_base(rev, main_rev).strip()
+                if merge_base:
+                    comparison["merge_base"] = merge_base
+            except git.exc.GitCommandError as e:
+                if getattr(e, "status", None) != 1:
+                    raise
 
             return comparison
         except GIT_ERRORS as e:
@@ -594,14 +613,33 @@ class BranchQueries:
         try:
             repo = self._get_repo()
 
-            # Get commits ahead (on branch but not on main)
+            # Get exact ahead/behind counts via rev-list (not capped by max_count=10)
             rev = self.refs.resolve(branch_name, repo)
+            main_rev = self.refs.resolve(main_branch, repo)
+            ahead_count = 0
+            behind_count = 0
+            try:
+                counts = repo.git.rev_list(
+                    "--left-right", "--count", f"{main_rev}...{rev}", "--"
+                ).strip()
+                parts = counts.split()
+                if len(parts) == 2:
+                    behind_count = int(parts[0])
+                    ahead_count = int(parts[1])
+            except (*GIT_ERRORS, ValueError):
+                pass
+
             ahead_commits = []
-            for commit in repo.iter_commits(f"{main_branch}..{rev}", max_count=10):
+            for commit in repo.iter_commits(f"{main_rev}..{rev}", max_count=10):
+                raw_msg = (
+                    commit.message
+                    if isinstance(commit.message, str)
+                    else commit.message.decode("utf-8", errors="ignore")
+                )
                 ahead_commits.append(
                     {
                         "sha": commit.hexsha[:7],
-                        "message": commit.message.strip().split("\n")[0],
+                        "message": raw_msg.strip().split("\n")[0],
                         "date": datetime.fromtimestamp(commit.committed_date, tz=UTC).strftime(
                             "%Y-%m-%d"
                         ),
@@ -610,11 +648,16 @@ class BranchQueries:
 
             # Get commits behind (on main but not on branch)
             behind_commits = []
-            for commit in repo.iter_commits(f"{rev}..{main_branch}", max_count=10):
+            for commit in repo.iter_commits(f"{rev}..{main_rev}", max_count=10):
+                raw_msg = (
+                    commit.message
+                    if isinstance(commit.message, str)
+                    else commit.message.decode("utf-8", errors="ignore")
+                )
                 behind_commits.append(
                     {
                         "sha": commit.hexsha[:7],
-                        "message": commit.message.strip().split("\n")[0],
+                        "message": raw_msg.strip().split("\n")[0],
                         "date": datetime.fromtimestamp(commit.committed_date, tz=UTC).strftime(
                             "%Y-%m-%d"
                         ),
@@ -622,8 +665,8 @@ class BranchQueries:
                 )
 
             return {
-                "ahead": len(ahead_commits),
-                "behind": len(behind_commits),
+                "ahead": ahead_count or len(ahead_commits),
+                "behind": behind_count or len(behind_commits),
                 "ahead_commits": ahead_commits,
                 "behind_commits": behind_commits,
             }

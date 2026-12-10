@@ -1,6 +1,7 @@
 """Logging configuration for git-branch-keeper"""
 
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import ClassVar
@@ -20,12 +21,16 @@ class ColoredFormatter(logging.Formatter):
     }
 
     def format(self, record):
-        """Format log record with colors if in a terminal."""
-        if sys.stderr.isatty():
-            levelname = record.levelname
-            if levelname in self.COLORS:
-                record.levelname = f"{self.COLORS[levelname]}{levelname}{self.COLORS['RESET']}"
-        return super().format(record)
+        """Format log record with colors if in a terminal, restoring levelname afterward."""
+        original_levelname = record.levelname
+        try:
+            if sys.stderr.isatty() and original_levelname in self.COLORS:
+                record.levelname = (
+                    f"{self.COLORS[original_levelname]}{original_levelname}{self.COLORS['RESET']}"
+                )
+            return super().format(record)
+        finally:
+            record.levelname = original_levelname
 
 
 def setup_logging(verbose: bool = False, debug: bool = False, tui_mode: bool = False) -> None:
@@ -47,24 +52,29 @@ def setup_logging(verbose: bool = False, debug: bool = False, tui_mode: bool = F
 
     # Configure root logger
     root_logger = logging.getLogger()
-    # In TUI mode, always use DEBUG level for root logger so file gets all messages
-    # Individual handlers control what actually gets written/displayed
     if tui_mode:
         root_logger.setLevel(logging.DEBUG)
     else:
         root_logger.setLevel(level)
 
-    # Remove existing handlers
+    # Remove and close existing handlers so FileHandlers do not leak FDs
     for handler in root_logger.handlers[:]:
         root_logger.removeHandler(handler)
+        try:
+            handler.close()
+        except OSError:
+            pass
 
     # Always add file handler in TUI mode or debug mode
     if tui_mode or debug:
         log_dir = Path.home() / ".git-branch-keeper"
-        log_dir.mkdir(parents=True, exist_ok=True)
+        log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         log_file = log_dir / "git-branch-keeper.log"
-        file_handler = logging.FileHandler(log_file, mode="w")  # Overwrite each run
-        file_handler.setLevel(logging.DEBUG)  # Always log everything to file
+        # Ensure restrictive permissions on log file before opening
+        fd = os.open(log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.close(fd)
+        file_handler = logging.FileHandler(log_file, mode="a", encoding="utf-8")
+        file_handler.setLevel(logging.DEBUG)
         file_formatter = logging.Formatter(
             fmt="%(asctime)s - %(name)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
         )
@@ -76,15 +86,12 @@ def setup_logging(verbose: bool = False, debug: bool = False, tui_mode: bool = F
         console_handler = logging.StreamHandler(sys.stderr)
         console_handler.setLevel(level)
 
-        # Set formatter based on mode
         if debug:
-            # Detailed format for debug mode
             formatter = ColoredFormatter(
                 fmt="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
                 datefmt="%Y-%m-%d %H:%M:%S",
             )
         else:
-            # Simple format for normal/verbose mode
             formatter = ColoredFormatter(fmt="[%(name)s] %(message)s")
 
         console_handler.setFormatter(formatter)
@@ -92,19 +99,6 @@ def setup_logging(verbose: bool = False, debug: bool = False, tui_mode: bool = F
 
 
 def get_logger(name: str) -> logging.Logger:
-    """
-    Get a logger instance for the specified module.
-
-    Args:
-        name: Name of the module (typically __name__)
-
-    Returns:
-        Logger instance
-    """
-    # Strip the package prefix for cleaner log names
-    if name.startswith("git_branch_keeper."):
-        name = name.replace("git_branch_keeper.", "")
-    if name.startswith("services."):
-        name = name.replace("services.", "")
-
+    """Get a logger instance for the specified module."""
+    name = name.removeprefix("git_branch_keeper.").removeprefix("services.")
     return logging.getLogger(name)

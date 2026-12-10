@@ -18,35 +18,6 @@ def format_status(status: BranchStatus) -> str:
     return STATUS_DISPLAY.get(status.value, status.value)
 
 
-def has_cleanup_blockers(
-    branch: BranchDetails,
-    protected_branches: list[str],
-    allow_remote_deletion: bool = False,
-) -> bool:
-    """Return True when a stale/merged row is blocked from cleanup.
-
-    The underlying merge/stale status remains true, but displaying a plain
-    ``merged`` label for dirty/protected cleanup candidates is misleading: from
-    the user's perspective those rows still need attention before safe cleanup.
-    """
-    if branch.status not in [BranchStatus.STALE, BranchStatus.MERGED]:
-        return False
-
-    if is_protected_name(branch.name, protected_branches):
-        return True
-
-    if not branch.has_local and not (branch.has_remote and branch.status == BranchStatus.MERGED):
-        return True
-    if not branch.has_local and not allow_remote_deletion:
-        return True
-
-    return (
-        branch.modified_files is True
-        or branch.untracked_files is True
-        or branch.staged_files is True
-    )
-
-
 def format_display_status(
     branch: BranchDetails,
     protected_branches: list[str],
@@ -122,7 +93,9 @@ def format_deletion_reason(status: BranchStatus) -> str:
         return "stale"
     if status == BranchStatus.UNSTARTED:
         return "unstarted"
-    return "merged"
+    if status == BranchStatus.MERGED:
+        return "merged"
+    return status.value
 
 
 def format_deletion_confirmation_items(
@@ -149,7 +122,8 @@ def format_deletion_confirmation_items(
         if branch.has_remote and not branch.has_local:
             remote_info = "remote only"
         elif branch.has_remote:
-            remote_info = "local and remote" if delete_remote else "local only, remote kept"
+            will_delete_remote = delete_remote and branch.status == BranchStatus.MERGED
+            remote_info = "local and remote" if will_delete_remote else "local only, remote kept"
         else:
             remote_info = "local only"
         lines.append(f"  • {branch.name} ({reason}, {remote_info})")

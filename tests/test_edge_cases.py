@@ -48,28 +48,31 @@ class TestProtectedRemoteBranches:
     def test_delete_protected_remote_branch(self, git_repo, mock_config):
         """Test deletion of branch with protected remote."""
         service = GitOperations(git_repo.working_dir, mock_config)
+        sha = "a" * 40
 
-        # Mock the repo.remote() call to simulate protected branch error
         with (
             patch.object(service, "has_remote_branch", return_value=True),
+            patch.object(service, "get_live_remote_branch_sha", return_value=(sha, None)),
+            patch.object(service, "is_branch_merged", return_value=True),
+            patch.object(service, "_git_can_verify_deletion", return_value=True),
             patch.object(service, "_get_repo") as mock_get_repo,
         ):
             mock_repo = Mock()
-            mock_remote = Mock()
-            mock_remote.push.side_effect = git.exc.GitCommandError(
+            mock_repo.git.push.side_effect = git.exc.GitCommandError(
                 "push", status=1, stderr="remote: error: GH006: Protected branch update failed"
             )
-            mock_repo.remote.return_value = mock_remote
             mock_repo.delete_head = Mock()
-            # repo.heads is subscriptable on a real repo; the tip SHA is read before deletion
-            mock_repo.heads = {"main": Mock(commit=Mock(hexsha="a" * 40))}
+            mock_repo.heads = {"feature/protected-remote": Mock(commit=Mock(hexsha=sha))}
             mock_get_repo.return_value = mock_repo
 
-            # Should handle gracefully
-            result = service.delete_branch("main", dry_run=False)
+            # Local deletion succeeds; rejected remote push is handled as partial success
+            result = service.delete_branch(
+                "feature/protected-remote", dry_run=False, delete_remote=True
+            )
 
-            # Local deletion should succeed even if remote fails
             assert result is True
+            mock_repo.delete_head.assert_called_once_with("feature/protected-remote")
+            mock_repo.git.push.assert_called_once()
 
 
 class TestGitHubAPIPagination:

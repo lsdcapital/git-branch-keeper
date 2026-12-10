@@ -18,6 +18,7 @@ from git_branch_keeper.services.git.merge_detector import MergeDetector
 from git_branch_keeper.services.git.refs import BranchRefResolver
 from git_branch_keeper.services.git.worktrees import WorktreeService
 from git_branch_keeper.utils.logging import get_logger
+from git_branch_keeper.utils.patterns import is_protected_name
 from git_branch_keeper.utils.remotes import detect_remote_name
 
 if TYPE_CHECKING:
@@ -40,15 +41,19 @@ class RemoteDeletionResult:
 class GitOperations:
     """Facade for Git operations, composing specialized services."""
 
-    def __init__(self, repo_path: str, config: Config | dict):
+    def __init__(self, repo_path: str, config: Config | dict, *, tui_mode: bool = False):
         """Initialize the service.
 
         Args:
             repo_path: Path to the git repository (string path, not repo object)
             config: Configuration dictionary or Config object
+            tui_mode: When True, suppress direct Rich stdout prints so Textual's screen
+                is not corrupted.
         """
         self.repo_path = repo_path
         self.config = config
+        self.tui_mode = tui_mode
+        self.last_deletion_warning: str | None = None
         self.verbose = config.get("verbose", False)
         self.debug_mode = config.get("debug", False)
         # Detect the remote once (prefers "origin"; adapts to a single non-origin remote).
@@ -91,6 +96,11 @@ class GitOperations:
             git.Repo: A fresh repository instance
         """
         return git.Repo(self.repo_path)
+
+    def _console_print(self, *args, **kwargs) -> None:
+        """Print to console only when not running inside the TUI."""
+        if not self.tui_mode:
+            console.print(*args, **kwargs)
 
     @contextmanager
     def _git_operation(self):
@@ -248,9 +258,13 @@ class GitOperations:
         """Get branch age. Delegates to BranchQueries."""
         return self.branch_queries.get_branch_age(branch_name)
 
-    def get_branch_sync_status(self, branch_name: str, main_branch: str) -> str:
+    def get_branch_sync_status(
+        self, branch_name: str, main_branch: str, *, skip_merge_check: bool = False
+    ) -> str:
         """Get branch sync status. Delegates to BranchQueries."""
-        return self.branch_queries.get_branch_sync_status(branch_name, main_branch)
+        return self.branch_queries.get_branch_sync_status(
+            branch_name, main_branch, skip_merge_check=skip_merge_check
+        )
 
     def get_last_commit_at(self, branch_name: str) -> str:
         """Get last commit timestamp. Delegates to BranchQueries."""
@@ -368,8 +382,16 @@ class GitOperations:
         an atomic compare-and-delete against it, so a commit that lands during the
         seconds of checks before this call is never discarded.
         """
+        self.last_deletion_warning = None
         with self._git_operation():
             try:
+                main_branch = self.config.get("main_branch", "main")
+                protected_branches = self.config.get("protected_branches", ["main", "master"])
+                if branch_name == main_branch or is_protected_name(branch_name, protected_branches):
+                    raise LocalDeletionRefusedError(
+                        f"Cannot delete protected branch: {branch_name}"
+                    )
+
                 repo = self._get_repo()
 
                 # Resolve the local head immediately before acting. Planning and the
@@ -401,6 +423,8 @@ class GitOperations:
                         raise ValueError(f"Could not verify remote tip: {error}")
                     if live_sha is None:
                         should_delete_remote = False
+                        if not dry_run:
+                            self._discard_remote_tracking_ref(repo, branch_name, deleted_sha)
                     elif live_sha != deleted_sha:
                         raise ValueError(
                             "Remote tip differs from local tip; remote work must be reviewed"
@@ -408,9 +432,7 @@ class GitOperations:
                     elif verify_remote is not None:
                         if not verify_remote(deleted_sha):
                             raise ValueError("Remote ownership or merged PR could not be verified")
-                    elif not self.is_branch_merged(
-                        branch_name, self.config.get("main_branch", "main"), force_refresh=True
-                    ):
+                    elif not self.is_branch_merged(branch_name, main_branch, force_refresh=True):
                         # A stale branch is unmerged by definition, so its remote is
                         # never deleted - but that is no reason to refuse the local
                         # delete the user asked for. Keep the remote, as the default
@@ -418,63 +440,79 @@ class GitOperations:
                         should_delete_remote = False
                         remote_kept_reason = "not merged into main"
 
-                # Delete local branch. Prefer `-d` so git independently confirms the
-                # branch is reachable before anything is discarded; fall back to `-D`
-                # only where `-d` structurally cannot succeed (rebase/squash merges,
-                # and stale branches, which are unmerged by definition). A `-d` that
-                # fails is git disagreeing with us - surface it instead of forcing.
+                # Delete local branch, then remote only when requested. Journal in
+                # `finally` covering both mutations so recovery info is recorded even
+                # if an exception or signal fires right after the local ref is removed.
                 local_deleted = False
-                if not dry_run:
-                    console.print(f"Deleting local branch {branch_name}...")
-                    if self._git_can_verify_deletion(repo, branch_name):
-                        try:
-                            repo.delete_head(branch_name)
-                        except git.exc.GitCommandError as e:
-                            raise LocalDeletionRefusedError(
-                                f"git branch -d refused: {self._git_error_detail(e)}"
-                            ) from e
-                    else:
-                        self._force_delete_local_branch(repo, branch_name, deleted_sha)
-                    local_deleted = True
-
-                # Delete remote branch only when requested. Journal in `finally` so
-                # the entry is written even if the remote push fails after the local
-                # branch is already gone - that's when recovery info matters most.
                 remote_deleted = False
                 try:
+                    if not dry_run:
+                        # Re-check checkout safety and tip immediately before mutating the
+                        # local ref (the remote/merge checks above can take seconds, and
+                        # `update-ref -d` bypasses git's own HEAD/worktree guards).
+                        try:
+                            if not repo.head.is_detached and repo.active_branch.name == branch_name:
+                                raise LocalDeletionRefusedError("Cannot delete current branch")
+                        except TypeError:
+                            pass
+                        checked_out_wt = self.worktree_service.find_worktree_for_branch(
+                            branch_name, refresh=True
+                        )
+                        if checked_out_wt is not None:
+                            raise LocalDeletionRefusedError(
+                                f"Branch is checked out in a worktree ({checked_out_wt.path})"
+                            )
+                        current_sha = repo.heads[branch_name].commit.hexsha
+                        if current_sha != deleted_sha:
+                            raise BranchMovedError(
+                                f"Branch tip changed from {deleted_sha[:12]} to {current_sha[:12]}"
+                            )
+
+                        self._console_print(f"Deleting local branch {escape(branch_name)}...")
+                        if self._git_can_verify_deletion(repo, branch_name):
+                            try:
+                                repo.delete_head(branch_name)
+                            except git.exc.GitCommandError as e:
+                                raise LocalDeletionRefusedError(
+                                    f"git branch -d refused: {self._git_error_detail(e)}"
+                                ) from e
+                        else:
+                            self._force_delete_local_branch(repo, branch_name, deleted_sha)
+                        local_deleted = True
+
                     if should_delete_remote:
                         if not dry_run:
                             try:
-                                console.print(f"Deleting remote branch {branch_name}...")
+                                self._console_print(
+                                    f"Deleting remote branch {escape(branch_name)}..."
+                                )
                                 repo.git.push(
                                     self.remote_name,
                                     f":refs/heads/{branch_name}",
                                     force_with_lease=f"refs/heads/{branch_name}:{deleted_sha}",
                                 )
                                 remote_deleted = True
-                                console.print(
-                                    f"[green]Deleted branch {branch_name} (local and remote)[/green]"
+                                self._console_print(
+                                    f"[green]Deleted branch {escape(branch_name)} (local and remote)[/green]"
                                 )
                             except git.exc.GitCommandError as e:
-                                # The local branch is already gone (and journaled), so
-                                # this is a partial success, not a failure: returning
-                                # False would leave callers showing a branch that no
-                                # longer exists. Report git's own reason - whether
-                                # protection, a lease rejection, or the network - rather
-                                # than guessing from str(e), which includes the branch
-                                # name and so matched "feature/protected-routes".
-                                detail = escape(self._git_error_detail(e))
-                                console.print(
-                                    f"[yellow]Could not delete remote branch "
-                                    f"{self.remote_name}/{branch_name}: {detail}[/yellow]"
+                                detail = self._git_error_detail(e)
+                                self.last_deletion_warning = (
+                                    f"Deleted local {branch_name}, but remote "
+                                    f"{self.remote_name}/{branch_name} could not be deleted: {detail}"
                                 )
-                                console.print(
-                                    f"[green]Deleted local branch {branch_name} only "
+                                self._console_print(
+                                    f"[yellow]Could not delete remote branch "
+                                    f"{escape(self.remote_name)}/{escape(branch_name)}: "
+                                    f"{escape(detail)}[/yellow]"
+                                )
+                                self._console_print(
+                                    f"[green]Deleted local branch {escape(branch_name)} only "
                                     "(remote kept)[/green]"
                                 )
                         else:
-                            console.print(
-                                f"[yellow]Would delete branch {branch_name} (local and remote)[/yellow]"
+                            self._console_print(
+                                f"[yellow]Would delete branch {escape(branch_name)} (local and remote)[/yellow]"
                             )
                     elif has_remote:
                         # Remote exists but we're keeping it
@@ -485,21 +523,23 @@ class GitOperations:
                             "use --remote to also delete it"
                         )
                         if not dry_run:
-                            console.print(
-                                f"[green]Deleted branch {branch_name} (local only - {kept})[/green]"
+                            self._console_print(
+                                f"[green]Deleted branch {escape(branch_name)} "
+                                f"(local only - {escape(kept)})[/green]"
                             )
                         else:
-                            console.print(
-                                f"[yellow]Would delete branch {branch_name} (local only - {kept})[/yellow]"
+                            self._console_print(
+                                f"[yellow]Would delete branch {escape(branch_name)} "
+                                f"(local only - {escape(kept)})[/yellow]"
                             )
                     else:
                         if not dry_run:
-                            console.print(
-                                f"[green]Deleted branch {branch_name} (local only)[/green]"
+                            self._console_print(
+                                f"[green]Deleted branch {escape(branch_name)} (local only)[/green]"
                             )
                         else:
-                            console.print(
-                                f"[yellow]Would delete branch {branch_name} (local only)[/yellow]"
+                            self._console_print(
+                                f"[yellow]Would delete branch {escape(branch_name)} (local only)[/yellow]"
                             )
                 finally:
                     if local_deleted and deleted_sha:
@@ -520,7 +560,9 @@ class GitOperations:
             except Exception as e:  # noqa: BLE001 - deletion must fail closed
                 # Deliberately broad: report the failure and keep the branch rather than
                 # letting anything unexpected propagate mid-way through a cleanup run.
-                console.print(f"[red]Error deleting branch {branch_name}: {escape(str(e))}[/red]")
+                self._console_print(
+                    f"[red]Error deleting branch {escape(branch_name)}: {escape(str(e))}[/red]"
+                )
                 return False
             finally:
                 self.ref_resolver.invalidate()
@@ -560,6 +602,7 @@ class GitOperations:
         to delete first. A force-with-lease expectation makes the operation fail
         closed if the upstream branch advanced after it was analyzed.
         """
+        self.last_deletion_warning = None
         with self._git_operation():
             try:
                 repo = self._get_repo()
@@ -621,14 +664,16 @@ class GitOperations:
 
                 if dry_run:
                     message = f"Would delete remote-only branch {self.remote_name}/{branch_name}"
-                    console.print(f"[yellow]{escape(message)}[/yellow]")
+                    self._console_print(f"[yellow]{escape(message)}[/yellow]")
                     return RemoteDeletionResult(
                         success=True,
                         outcome="dry_run",
                         message=message,
                     )
 
-                console.print(f"Deleting remote-only branch {self.remote_name}/{branch_name}...")
+                self._console_print(
+                    f"Deleting remote-only branch {escape(self.remote_name)}/{escape(branch_name)}..."
+                )
                 try:
                     repo.git.push(
                         self.remote_name,
@@ -649,10 +694,12 @@ class GitOperations:
                     remote_deleted=True,
                     remote_name=self.remote_name,
                     batch_id=batch_id,
+                    had_local=False,
                 )
                 self._discard_remote_tracking_ref(repo, branch_name, expected_sha)
-                console.print(
-                    f"[green]Deleted remote-only branch {self.remote_name}/{branch_name}[/green]"
+                self._console_print(
+                    f"[green]Deleted remote-only branch "
+                    f"{escape(self.remote_name)}/{escape(branch_name)}[/green]"
                 )
                 return RemoteDeletionResult(
                     success=True,
@@ -661,8 +708,8 @@ class GitOperations:
                     remote_deleted=True,
                 )
             except Exception as e:  # noqa: BLE001 - deletion must fail closed
-                console.print(
-                    f"[red]Error deleting remote branch {branch_name}: {escape(str(e))}[/red]"
+                self._console_print(
+                    f"[red]Error deleting remote branch {escape(branch_name)}: {escape(str(e))}[/red]"
                 )
                 return RemoteDeletionResult(
                     success=False,

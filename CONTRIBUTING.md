@@ -106,13 +106,16 @@ Run formatters and linters before committing:
 
 ```bash
 # Format code
-black .
+uv run black .
 
 # Lint code
-ruff check .
+uv run ruff check .
 
 # Type check
-mypy git_branch_keeper
+uv run mypy git_branch_keeper tests
+
+# Or run all checks at once
+make check
 ```
 
 ### Code Guidelines
@@ -148,7 +151,7 @@ mypy git_branch_keeper
 
 4. **Logging**: Use the logger instead of print statements
    ```python
-   from .logging_config import get_logger
+   from git_branch_keeper.utils.logging import get_logger
 
    logger = get_logger(__name__)
    logger.debug("Detailed debug information")
@@ -164,27 +167,17 @@ git-branch-keeper/
 ├── git_branch_keeper/
 │   ├── __init__.py
 │   ├── __version__.py
-│   ├── cli.py              # Command-line interface
-│   ├── core.py             # Main BranchKeeper class
-│   ├── tui.py              # Textual TUI interface
-│   ├── args.py             # Argument parsing
-│   ├── config.py           # Configuration management
-│   ├── constants.py        # Constants and configuration
-│   ├── formatters.py       # Output formatting utilities
-│   ├── logging_config.py   # Logging setup
-│   ├── models/
-│   │   ├── __init__.py
-│   │   ├── branch.py       # Branch data models
-│   │   └── worktree.py     # Worktree models
-│   └── services/
-│       ├── __init__.py
-│       ├── git_service.py              # Git operations
-│       ├── github_service.py           # GitHub API integration
-│       ├── branch_status_service.py    # Branch status logic
-│       ├── branch_validation_service.py # Validation rules
-│       ├── cache_service.py            # Caching logic
-│       └── display_service.py          # Terminal output
-├── tests/                  # Test files (to be added)
+│   ├── config.py           # Configuration loading and validation
+│   ├── constants.py        # Constants and display legends
+│   ├── exceptions.py       # Custom exception hierarchy
+│   ├── cli/                # CLI entry point, arg parsing, undo command
+│   ├── core/               # Main BranchKeeper orchestrator
+│   ├── formatters/         # Table, JSON, status, and hyperlink formatters
+│   ├── models/             # Branch and worktree data models
+│   ├── services/           # Git, GitHub, status, validation, cache, journal, undo, display
+│   ├── ui/                 # Textual TUI app, modals, and info screens
+│   └── utils/              # Logging, remotes, git status parsing, repo format
+├── tests/                  # Automated pytest suite
 ├── README.md
 ├── CHANGELOG.md
 ├── CONTRIBUTING.md
@@ -197,7 +190,13 @@ git-branch-keeper/
 
 ### Running Tests
 
-While the test suite is still being developed, manual testing is crucial:
+Run the automated test suite with `uv` or `make`:
+
+```bash
+uv run pytest
+```
+
+For manual end-to-end verification:
 
 1. Test in a sample repository:
    ```bash
@@ -217,7 +216,7 @@ While the test suite is still being developed, manual testing is crucial:
 
 ### Writing Tests
 
-When the test suite is added, please include tests for:
+Please include unit and regression tests for:
 - New features
 - Bug fixes
 - Edge cases
@@ -228,11 +227,12 @@ When the test suite is added, please include tests for:
 ### Before Submitting
 
 1. Ensure your code follows the coding standards
-2. Run formatters and linters:
+2. Run formatters, linters, type checks, and tests:
    ```bash
-   black .
-   ruff check .
-   mypy git_branch_keeper
+   uv run black --check .
+   uv run ruff check .
+   uv run mypy git_branch_keeper tests
+   uv run pytest
    ```
 3. Test your changes manually
 4. Update documentation if needed

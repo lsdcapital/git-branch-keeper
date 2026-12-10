@@ -2,12 +2,28 @@
 
 from __future__ import annotations
 
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
+from rich.markup import escape
 from rich.style import Style
 from rich.text import Text
 
 from git_branch_keeper.formatters.branch import format_branch_name
+
+
+def _valid_http_base_url(github_base_url: str | None) -> str | None:
+    """Return a validated http(s) base URL without trailing slash, or None."""
+    if not github_base_url:
+        return None
+    parsed = urlparse(github_base_url)
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        return None
+    return github_base_url.rstrip("/")
+
+
+def _escape_link_url(url: str) -> str:
+    """Ensure brackets in a URL cannot break Rich's `[link=...]` markup tag."""
+    return url.replace("[", "%5B").replace("]", "%5D")
 
 
 def _pr_display_and_url(
@@ -17,13 +33,15 @@ def _pr_display_and_url(
     if not pr_status:
         return "", None
 
+    base_url = _valid_http_base_url(github_base_url)
+
     if pr_status.startswith("target:"):
         count = pr_status.split(":", 1)[1]
-        url = f"{github_base_url}/pulls" if github_base_url else None
+        url = f"{base_url}/pulls" if base_url else None
         return count, url
 
     number = pr_status.removeprefix("#")
-    url = f"{github_base_url}/pull/{number}" if github_base_url else None
+    url = f"{base_url}/pull/{quote(number, safe='')}" if base_url else None
     return f"#{number}", url
 
 
@@ -41,9 +59,10 @@ def format_pr_link(pr_status: str | None, github_base_url: str | None) -> str:
     display, url = _pr_display_and_url(pr_status, github_base_url)
     if not display:
         return ""
+    safe_display = escape(display)
     if not url:
-        return display
-    return f"[link={url}]{display}[/link]"
+        return safe_display
+    return f"[link={_escape_link_url(url)}]{safe_display}[/link]"
 
 
 def format_pr_text(pr_status: str | None, github_base_url: str | None) -> Text:
@@ -79,12 +98,13 @@ def format_branch_link(
     Returns:
         Formatted branch name (may include Rich markup for link)
     """
-    display_name = format_branch_name(branch_name, is_current)
+    display_name = escape(format_branch_name(branch_name, is_current))
+    base_url = _valid_http_base_url(github_base_url)
 
-    if not github_base_url:
+    if not base_url:
         return display_name
 
-    return f"[link={_tree_url(github_base_url, branch_name)}]{display_name}[/link]"
+    return f"[link={_escape_link_url(_tree_url(base_url, branch_name))}]{display_name}[/link]"
 
 
 def format_branch_link_with_indent(
@@ -106,10 +126,13 @@ def format_branch_link_with_indent(
         Formatted branch name (may include indent and Rich markup for link)
     """
     indent = "  └─ " if is_worktree else ""
-    display_name = format_branch_name(branch_name, is_current)
+    display_name = escape(format_branch_name(branch_name, is_current))
+    base_url = _valid_http_base_url(github_base_url)
 
-    if not github_base_url:
+    if not base_url:
         return f"{indent}{display_name}"
 
     # Add indent before the link
-    return f"{indent}[link={_tree_url(github_base_url, branch_name)}]{display_name}[/link]"
+    return (
+        f"{indent}[link={_escape_link_url(_tree_url(base_url, branch_name))}]{display_name}[/link]"
+    )

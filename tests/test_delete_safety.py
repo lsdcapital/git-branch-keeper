@@ -384,3 +384,115 @@ def test_force_delete_removes_upstream_config_like_branch_D(git_repo):
     assert success is True, error
     assert "feature/abandoned" not in [h.name for h in repo.heads]
     assert "branch.feature/abandoned" not in repo.git.config("--list")
+
+
+def test_safe_delete_refuses_if_tip_moves_after_remote_check(merged_repo, monkeypatch):
+    """A commit landing between the initial SHA capture and `git branch -d` is kept."""
+    from git_branch_keeper.exceptions import BranchMovedError
+
+    repo = merged_repo
+    repo.git.push("origin", "main")
+    repo.git.push("-u", "origin", "feature/done")
+    keeper = _keeper(repo)
+
+    real_live_sha = keeper.git_service.get_live_remote_branch_sha
+    landed = {}
+
+    def advance_branch_during_remote_check(name):
+        sha, err = real_live_sha(name)
+        tree = repo.heads[name].commit.tree.hexsha
+        parent = repo.heads[name].commit.hexsha
+        landed["sha"] = repo.git.commit_tree(tree, "-p", parent, "-m", "late commit")
+        repo.git.update_ref(f"refs/heads/{name}", landed["sha"])
+        return sha, err
+
+    monkeypatch.setattr(
+        keeper.git_service, "get_live_remote_branch_sha", advance_branch_during_remote_check
+    )
+
+    with pytest.raises(BranchMovedError):
+        keeper.git_service.delete_branch("feature/done", dry_run=False, delete_remote=True)
+
+    assert repo.heads["feature/done"].commit.hexsha == landed["sha"]
+
+
+def test_git_operations_delete_branch_refuses_branch_checked_out_in_worktree(merged_repo, tmp_path):
+    """Direct GitOperations.delete_branch refuses branches checked out in a linked worktree."""
+    from git_branch_keeper.exceptions import LocalDeletionRefusedError
+
+    repo = merged_repo
+    wt_path = tmp_path / "wt-done"
+    repo.git.worktree("add", str(wt_path), "feature/done")
+    keeper = _keeper(repo)
+
+    with pytest.raises(LocalDeletionRefusedError, match="worktree"):
+        keeper.git_service.delete_branch("feature/done", dry_run=False)
+
+    assert "feature/done" in [h.name for h in repo.heads]
+
+
+def test_dict_config_custom_main_branch_is_protected_from_delete(git_repo):
+    """Passing a dict config with custom main_branch still protects that branch."""
+    repo = git_repo
+    repo.git.checkout("-b", "develop")
+    repo.git.checkout("main")
+
+    keeper = BranchKeeper(
+        repo.working_dir,
+        {"main_branch": "develop", "dry_run": False, "interactive": False},
+    )
+
+    assert "develop" in keeper.protected_branches
+    success, error = keeper.delete_branch("develop", "stale")
+    assert success is False
+    assert "protected" in error.lower()
+    assert "develop" in [h.name for h in repo.heads]
+
+
+def test_delete_branch_and_perform_deletion_refuse_protected_branch_and_worktree(
+    git_repo, tmp_path
+):
+    """Protected branches and their worktrees cannot be deleted even under detached HEAD."""
+    from git_branch_keeper.models.branch import BranchDetails, BranchStatus
+
+    repo = git_repo
+    repo.git.checkout("-b", "release/1.0")
+    repo.git.checkout("main")
+    wt_path = tmp_path / "wt-release"
+    repo.git.worktree("add", str(wt_path), "release/1.0")
+    # Detach HEAD so current-branch check alone would not protect `main` or `release/1.0`.
+    repo.git.checkout("--detach", "HEAD")
+
+    keeper = BranchKeeper(
+        repo.working_dir,
+        Config(
+            dry_run=False,
+            interactive=False,
+            main_branch="main",
+            protected_branches=["main", "release/*"],
+        ),
+    )
+
+    ok_main, err_main = keeper.delete_branch("main", "stale")
+    assert ok_main is False
+    assert "protected" in err_main.lower()
+    assert "main" in [h.name for h in repo.heads]
+
+    wt_row = BranchDetails(
+        name="release/1.0",
+        last_commit_date="2026-01-01",
+        age_days=100,
+        status=BranchStatus.STALE,
+        modified_files=False,
+        untracked_files=False,
+        staged_files=False,
+        has_remote=False,
+        sync_status="local",
+        is_worktree=True,
+        worktree_path=str(wt_path),
+    )
+    _, _, removed_wt, failed_wt = keeper.perform_deletion([], [wt_row], force_mode=True)
+    assert removed_wt == []
+    assert len(failed_wt) == 1
+    assert "protected" in failed_wt[0][1].lower()
+    assert wt_path.exists()

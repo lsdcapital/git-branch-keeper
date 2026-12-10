@@ -90,10 +90,13 @@ Plain CLI mode is read-only unless cleanup is requested. Local-only deletion is 
 | ↑ / ↓ | Navigate branches |
 | Space | Mark or unmark a branch |
 | a | Mark all deletable branches |
+| f | Force-mark a blocked branch or worktree |
 | Enter | Review deletion of marked branches |
+| v | Cycle view (Local / Remote / All) |
 | d | Review your merged remote branches / return to local-only cleanup |
+| u | Undo the most recent deletion batch |
 | i | Show branch details |
-| r | Fetch/prune the selected remote and refresh |
+| r | Refresh the current view (fetches/prunes remote in Remote/All views) |
 | q | Quit |
 
 ## Optional GitHub integration

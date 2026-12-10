@@ -69,4 +69,6 @@ dmypy.json
 
 # Generated version file
 git_branch_keeper/_version.py
-.impeccable
+# Local agent/editor state
+.claude/
+.impeccable/

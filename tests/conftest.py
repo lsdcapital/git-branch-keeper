@@ -108,14 +108,17 @@ def git_repo_with_branches(git_repo):
     repo.index.add(["feature.txt"])
     repo.index.commit("Add feature")
 
-    # Create stale branch (old commit)
+    # Create stale branch (backdated commit older than default 30-day stale threshold)
     repo.git.checkout("main")
     repo.git.checkout("-b", "stale/old-branch")
     old_file = repo_path / "old.txt"
     old_file.write_text("Old content\n")
     repo.index.add(["old.txt"])
-    repo.index.commit("Old commit")
-    # Make the commit appear old (this is a simulation - real age would require waiting)
+    with repo.git.custom_environment(
+        GIT_AUTHOR_DATE="2020-01-01T00:00:00Z",
+        GIT_COMMITTER_DATE="2020-01-01T00:00:00Z",
+    ):
+        repo.git.commit("-m", "Old commit")
 
     # Create merged branch
     repo.git.checkout("main")

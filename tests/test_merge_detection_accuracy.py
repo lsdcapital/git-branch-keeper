@@ -6,6 +6,7 @@ case is the one the previous diff-based implementation missed.
 """
 
 import os
+from pathlib import Path
 
 import git
 import pytest
@@ -172,3 +173,72 @@ class TestMergeStyles:
         r.git.checkout("main")
         md = _detector(path)
         assert md.is_branch_merged("feature/x", "main") is False
+
+    def test_git_cherry_rejects_whitespace_only_difference_on_single_commit(self, repo):
+        """A single commit that differs only in indentation must not pass git cherry."""
+        r, path = repo
+        r.git.checkout("-b", "feature/reindent")
+        _commit(r, path, "m.py", "def f(x):\n    if x:\n        a()\n        b()\n", "branch")
+        r.git.checkout("main")
+        _commit(r, path, "m.py", "def f(x):\n    if x:\n        a()\n    b()\n", "main")
+        md = _detector(path)
+        assert md.is_branch_merged("feature/reindent", "main") is False
+
+    def test_git_cherry_rejects_branch_with_merge_commit(self, repo):
+        """A branch containing a merge commit with manual edits must not pass git cherry."""
+        r, path = repo
+        r.git.checkout("-b", "side")
+        _commit(r, path, "shared.txt", "side\n", "side work")
+        r.git.checkout("main")
+        r.git.checkout("-b", "feature/merged-conflict")
+        _commit(r, path, "shared.txt", "branch\n", "branch work")
+        # Merge `side` into `feature/merged-conflict` with a manual resolution not in main.
+        r.git.merge("side", "--no-commit", "--no-ff", "-X", "ours")
+        (Path(path) / "shared.txt").write_text("manual resolution\n")
+        r.index.add(["shared.txt"])
+        r.index.commit("Merge side with manual resolution")
+        # Apply both non-merge commits onto main so git cherry would report all '-'.
+        r.git.checkout("main")
+        r.git.cherry_pick("side")
+        r.git.checkout("main", "--", "shared.txt")
+        _commit(r, path, "other.txt", "other\n", "advance main")
+        md = _detector(path)
+        assert md.is_branch_merged("feature/merged-conflict", "main") is False
+
+    def test_tag_matching_remote_branch_name_does_not_shadow_unmerged_remote(self, repo, tmp_path):
+        """A tag named origin/<branch> pointing at a merged commit must not mask an unmerged remote."""
+        r, path = repo
+        bare = tmp_path / "remote.git"
+        git.Repo.init(bare, bare=True)
+        r.create_remote("origin", str(bare))
+        r.git.push("origin", "main")
+
+        # Create an unmerged remote-only branch `feat/tag-clash`.
+        r.git.checkout("-b", "feat/tag-clash")
+        _commit(r, path, "unmerged.txt", "real unmerged work\n", "unmerged")
+        r.git.push("origin", "feat/tag-clash")
+        r.git.checkout("main")
+        r.git.branch("-D", "feat/tag-clash")
+
+        # Create a tag `origin/feat/tag-clash` pointing at main (already merged!).
+        r.git.tag("origin/feat/tag-clash", "main")
+
+        md = _detector(path)
+        assert md.is_branch_merged("feat/tag-clash", "main") is False
+
+    def test_local_branch_sharing_name_with_tag_still_detects_merge(self, repo):
+        """A merged local branch that shares a name with a tag is still detected as merged."""
+        r, path = repo
+        r.git.checkout("-b", "v1.0")
+        _commit(r, path, "release.txt", "release\n", "release")
+        r.git.checkout("main")
+        r.git.merge("v1.0", "--no-ff", "-m", "Merge v1.0")
+        # Create an unrelated commit and point tag `v1.0` at it.
+        r.git.checkout("-b", "temp-tag-target")
+        _commit(r, path, "unmerged.txt", "tag target\n", "tag target")
+        r.git.tag("v1.0", "HEAD")
+        r.git.checkout("main")
+        r.git.branch("-D", "temp-tag-target")
+
+        md = _detector(path)
+        assert md.is_branch_merged("v1.0", "main") is True

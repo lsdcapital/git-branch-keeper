@@ -74,8 +74,17 @@ def main():
         # Build config from parsed arguments.
         # CLI mode is read-only by default. Cleanup/deletion is only enabled by
         # --delete, deprecated --cleanup, legacy --force, or --dry-run preview.
-        # JSON output is an agent-friendly read-only scan mode, so force dry_run.
+        # JSON output is strictly a read-only scan mode: fail closed on destructive/TUI flags.
         delete_requested = parsed_args.delete or parsed_args.cleanup or parsed_args.force
+        if output_json and (delete_requested or parsed_args.interactive):
+            _print_json(
+                _json_error(
+                    "JSON_UNSUPPORTED_FOR_FLAG",
+                    "JSON output is read-only and cannot be combined with "
+                    "--delete, --cleanup, --force, or --interactive",
+                )
+            )
+            return 2
         cleanup_enabled = delete_requested or parsed_args.dry_run
 
         settings = load_config(parsed_args.config)
@@ -116,11 +125,13 @@ def main():
 
         # Determine if we should use interactive mode.
         # JSON output is always non-interactive to keep stdout machine-readable.
+        # Auto-TUI requires both stdin and stdout to be TTYs so pipes/redirects stay plain CLI.
         cli_mode_requested = parsed_args.cli or parsed_args.no_interactive
         use_interactive = (
             False
             if output_json
-            else parsed_args.interactive or (sys.stdin.isatty() and not cli_mode_requested)
+            else parsed_args.interactive
+            or (sys.stdin.isatty() and sys.stdout.isatty() and not cli_mode_requested)
         )
 
         # Setup logging after determining mode. JSON output uses file logging so
@@ -131,7 +142,7 @@ def main():
             tui_mode=use_interactive or output_json,
         )
 
-        if parsed_args.debug and not output_json:
+        if parsed_args.debug and not output_json and not use_interactive:
             console.print("[yellow]Debug mode enabled[/yellow]")
 
             # Show threading information
@@ -148,7 +159,7 @@ def main():
             console.print("[yellow]Configuration:[/yellow]")
             for key, value in config.to_dict().items():
                 display_value = "[configured]" if key == "github_token" and value else value
-                console.print(f"  {key}: {display_value}")
+                console.print(f"  {escape(str(key))}: {escape(str(display_value))}")
             console.print(
                 "[dim]Note: Debug mode forces sequential processing for readable logs[/dim]"
             )
@@ -156,39 +167,51 @@ def main():
         # Initialize BranchKeeper with repo_path and config.
         # Suppress Rich console output in TUI and JSON modes.
         keeper = BranchKeeper(os.getcwd(), config, tui_mode=use_interactive or output_json)
+        try:
+            remote_synced = True
+            remote_sync_error = None
+            if parsed_args.refresh:
+                remote_synced, remote_sync_error = keeper.sync_remote_refs()
+                if not remote_synced and not output_json and not use_interactive:
+                    console.print(
+                        f"[yellow]Remote synchronization failed; analyzing existing refs: "
+                        f"{escape(str(remote_sync_error))}[/yellow]"
+                    )
 
-        if parsed_args.refresh:
-            remote_synced, remote_sync_error = keeper.sync_remote_refs()
-            if not remote_synced and not output_json:
-                console.print(
-                    f"[yellow]Remote synchronization failed; analyzing existing refs: "
-                    f"{remote_sync_error}[/yellow]"
-                )
+            if output_json:
+                from git_branch_keeper.formatters.json_output import analysis_to_dict
 
-        if output_json:
-            from git_branch_keeper.formatters.json_output import analysis_to_dict
+                analysis = keeper.analyze_branches(show_progress=False)
+                payload = analysis_to_dict(keeper, analysis)
+                if parsed_args.refresh:
+                    payload["remote_sync"] = {
+                        "requested": True,
+                        "synced": remote_synced,
+                        "error": remote_sync_error,
+                    }
+                _print_json(payload)
+                return 0
 
-            analysis = keeper.analyze_branches(show_progress=False)
-            _print_json(analysis_to_dict(keeper, analysis))
+            # Check if interactive mode should be used
+            if use_interactive:
+                # Launch interactive TUI mode immediately
+                # TUI will load data in background with status-bar progress
+                from git_branch_keeper.ui import BranchKeeperApp
+
+                # TUI keeps its historical behavior: auto-mark recommended cleanup
+                # candidates by default, while --dry-run disables auto-marking.
+                app = BranchKeeperApp(keeper, cleanup_mode=not parsed_args.dry_run)
+                app.run()
+            else:
+                # Normal CLI mode is read-only unless cleanup/deletion (or dry-run preview)
+                # was explicitly requested.
+                if not keeper.process_branches(cleanup_enabled=cleanup_enabled):
+                    return 1
+
             return 0
-
-        # Check if interactive mode should be used
-        if use_interactive:
-            # Launch interactive TUI mode immediately
-            # TUI will load data in background with status-bar progress
-            from git_branch_keeper.ui import BranchKeeperApp
-
-            # TUI keeps its historical behavior: auto-mark recommended cleanup
-            # candidates by default, while --dry-run disables auto-marking.
-            app = BranchKeeperApp(keeper, cleanup_mode=not parsed_args.dry_run)
-            app.run()
-        else:
-            # Normal CLI mode is read-only unless cleanup/deletion (or dry-run preview)
-            # was explicitly requested.
-            if not keeper.process_branches(cleanup_enabled=cleanup_enabled):
-                return 1
-
-        return 0
+        finally:
+            if hasattr(keeper, "close"):
+                keeper.close()
     except KeyboardInterrupt:
         if output_json:
             _print_json(_json_error("OPERATION_CANCELLED", "Operation cancelled by user"))

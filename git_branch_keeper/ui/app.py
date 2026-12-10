@@ -13,6 +13,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Container, Horizontal
 from textual.coordinate import Coordinate
+from textual.css.query import NoMatches
 from textual.timer import Timer
 from textual.widgets import Button, DataTable, Footer, Static
 
@@ -160,8 +161,9 @@ class BranchKeeperApp(App):
         self.analysis: BranchAnalysisResult | None = None
         self.marked_branches: set[str] = set()  # Normal marked branches
         self.force_marked_branches: set[str] = set()  # Force-marked branches
-        self.sort_column = "age"
-        self.sort_reverse = False  # Newest first by default
+        config_sort_by = keeper.config.get("sort_by", "age")
+        self.sort_column = "branch" if config_sort_by == "name" else config_sort_by
+        self.sort_reverse = keeper.config.get("sort_order", "asc") == "desc"
         self.cleanup_mode = cleanup_mode
         self.is_refreshing = False
         self.operation_label = "Refreshing"
@@ -348,11 +350,24 @@ class BranchKeeperApp(App):
                 self._loaded_views.add("all")
 
         if preserve_marks:
-            existing_names = {branch.name for branch in self.branches}
-            self.marked_branches = {name for name in self.marked_branches if name in existing_names}
-            self.force_marked_branches = {
-                name for name in self.force_marked_branches if name in existing_names
-            }
+            prev_normal = set(self.marked_branches)
+            prev_force = set(self.force_marked_branches)
+            self.marked_branches.clear()
+            self.force_marked_branches.clear()
+            dropped = 0
+            for name in prev_normal:
+                ok, _ = self._mark_with_hierarchy(name, self.marked_branches, is_force=False)
+                if not ok:
+                    dropped += 1
+            for name in prev_force:
+                ok, _ = self._mark_with_hierarchy(name, self.force_marked_branches, is_force=True)
+                if not ok:
+                    dropped += 1
+            if dropped:
+                self._set_status_message(
+                    f"Cleared {dropped} mark{'s' if dropped != 1 else ''} after branch state changed",
+                    severity="warning",
+                )
         else:
             self.marked_branches.clear()
             self.force_marked_branches.clear()
@@ -444,8 +459,15 @@ class BranchKeeperApp(App):
             )
 
     def _set_analysis_progress(self, progress: BranchAnalysisProgress) -> None:
-        """Update TUI-native branch-analysis progress."""
+        """Update TUI-native branch-analysis progress without O(N) full status recomputation."""
         self.analysis_progress = progress
+        if self.is_refreshing:
+            try:
+                dynamic_widget = self.query_one("#status-dynamic", Static)
+                dynamic_widget.update(Text(self._format_operation_progress(), style="bold yellow"))
+                return
+            except NoMatches:
+                pass
         self._update_status()
 
     def _analysis_progress_callback(self, progress: BranchAnalysisProgress) -> None:
@@ -749,8 +771,18 @@ class BranchKeeperApp(App):
             return False, "Branch not found"
 
         # Validate ALL related items before marking any
+        current_branch = self._current_branch_name()
+        has_worktree_row = any(b.is_worktree for b in matching)
         issues = []
         for branch in matching:
+            # Check protected branches first (always enforced)
+            if BranchValidationService.is_protected(branch.name, self.keeper.protected_branches):
+                logger.debug(f"[MARK_WITH_HIERARCHY] {branch.name} is protected")
+                return False, "Cannot mark protected branch"
+
+            if not branch.is_worktree and current_branch and branch.name == current_branch:
+                return False, "Cannot mark currently checked out branch"
+
             if not branch.is_worktree and not branch.has_local and not self.keeper.delete_remote:
                 return (
                     False,
@@ -760,12 +792,21 @@ class BranchKeeperApp(App):
             if (
                 not branch.is_worktree
                 and not branch.has_local
-                and not (branch.has_remote and (branch.status == BranchStatus.MERGED or is_force))
+                and not (
+                    branch.has_remote
+                    and (
+                        branch.status == BranchStatus.MERGED
+                        or (
+                            is_force
+                            and branch.status in (BranchStatus.STALE, BranchStatus.UNSTARTED)
+                        )
+                    )
+                )
             ):
                 logger.debug(f"[MARK_WITH_HIERARCHY] {branch.name} is remote-only")
                 return (
                     False,
-                    "Cannot mark a remote-only branch unless it is merged; press 'f' to force-mark",
+                    "Cannot mark a remote-only branch unless it is merged; press 'f' to force-mark stale/unstarted",
                 )
 
             if (
@@ -776,30 +817,50 @@ class BranchKeeperApp(App):
             ):
                 return False, "Remote branch is outside your verified merged-PR selection"
 
-            # Check protected branches (always enforced)
-            if BranchValidationService.is_protected(branch.name, self.keeper.protected_branches):
-                logger.debug(f"[MARK_WITH_HIERARCHY] {branch.name} is protected")
-                return False, "Cannot mark protected branch"
+            # A branch checked out in a worktree whose worktree row is not removable in
+            # this view (e.g. main working tree, or Remote view) cannot be deleted.
+            if (
+                not branch.is_worktree
+                and branch.in_worktree
+                and not has_worktree_row
+                and not branch.worktree_is_orphaned
+            ):
+                return False, "Branch is checked out in a worktree that cannot be removed here"
 
-            # Only cleanup candidates can be marked. Confirm filters branches through
-            # is_deletable, but marking a branch also marks its worktree row, so an
-            # ACTIVE branch's clean worktree used to be removed (with any ignored
-            # files, like .env) while the branch itself was silently skipped.
+            # Only cleanup candidates can be marked. Even with force-mark (`f`), ACTIVE
+            # branches are never eligible for deletion.
             if not is_force and not self._is_markable_status(branch):
                 return False, "Can only mark stale or merged branches"
+            if (
+                is_force
+                and not branch.is_worktree
+                and branch.status
+                not in (BranchStatus.STALE, BranchStatus.MERGED, BranchStatus.UNSTARTED)
+            ):
+                return False, "Cannot force-mark an active branch"
 
-            # Check uncommitted changes (unless force mode)
-            if not is_force:
+            # Check uncommitted or unknown changes (unless force mode)
+            if not is_force and not (branch.is_worktree and branch.worktree_is_orphaned):
                 has_uncommitted = (
                     branch.modified_files is True
                     or branch.untracked_files is True
                     or branch.staged_files is True
+                )
+                has_unknown = (
+                    branch.modified_files is None
+                    or branch.untracked_files is None
+                    or branch.staged_files is None
                 )
                 if has_uncommitted:
                     if branch.is_worktree:
                         issues.append("worktree has uncommitted changes")
                     else:
                         issues.append("branch has uncommitted changes")
+                elif has_unknown:
+                    if branch.is_worktree:
+                        issues.append("worktree status could not be verified")
+                    else:
+                        issues.append("branch status could not be verified")
 
         # If any validation issues, return error
         if issues:
@@ -818,7 +879,7 @@ class BranchKeeperApp(App):
         """Whether a row's status makes it a cleanup candidate for a normal mark."""
         if branch.is_worktree:
             return WorktreeService.is_worktree_removable(branch)
-        return branch.worktree_is_orphaned or branch.status in (
+        return branch.status in (
             BranchStatus.STALE,
             BranchStatus.MERGED,
         )
@@ -989,6 +1050,12 @@ class BranchKeeperApp(App):
 
     def action_open_pr(self, url: str) -> None:
         """Open a PR link from the branch table in the default browser."""
+        from urllib.parse import urlparse
+
+        parsed = urlparse(url)
+        if parsed.scheme not in ("https", "http") or not parsed.netloc:
+            self._set_status_message("Refusing to open invalid pull request URL")
+            return
         self.open_url(url)
         self._set_status_message("Opening pull request in browser…")
 
@@ -1173,22 +1240,48 @@ class BranchKeeperApp(App):
             branches_by_name.setdefault(branch.name, []).append(branch)
 
         items = []
+        worktree_items = []
         local_count = remote_count = 0
         for name, rows in branches_by_name.items():
             locations = []
-            has_local = any(branch.has_local for branch in rows)
+            has_local = any(branch.has_local and not branch.is_worktree for branch in rows)
             if has_local:
                 locations.append("local")
                 local_count += 1
-            if any(b.has_remote and self._remote_deletion_allowed(b) for b in rows):
+            will_delete_remote = any(
+                not b.is_worktree
+                and b.has_remote
+                and self._remote_deletion_allowed(b)
+                and (not b.has_local or b.status == BranchStatus.MERGED)
+                for b in rows
+            )
+            if will_delete_remote:
                 locations.append(self.keeper.remote_name)
                 remote_count += 1
+            if not locations:
+                continue
             scope = " + ".join(locations)
             force = " · force" if name in self.force_marked_branches else ""
             items.append(f"• {name} · {scope}{force}")
+            for wt in rows:
+                if wt.is_worktree and wt.worktree_path:
+                    wt_force = (
+                        " (force: discards uncommitted files)"
+                        if name in self.force_marked_branches
+                        else ""
+                    )
+                    worktree_items.append(f"• {wt.worktree_path}{wt_force}")
 
-        count = len(branches_by_name)
+        count = len(items)
         sections = [ConfirmationSection("Branches", "\n".join(items))]
+        if worktree_items:
+            sections.append(
+                ConfirmationSection(
+                    f"Worktrees to remove ({len(worktree_items)})",
+                    "\n".join(worktree_items),
+                    tone="warning",
+                )
+            )
         if self.keeper.dry_run:
             sections.append(
                 ConfirmationSection(
@@ -1215,22 +1308,29 @@ class BranchKeeperApp(App):
         def process_marked_branches(marked_set, is_force):
             branches = []
             worktrees = []
+            current_branch = self._current_branch_name()
 
             for branch_name in marked_set:
                 matching = [b for b in self.branches if b.name == branch_name]
 
                 for branch in matching:
+                    if BranchValidationService.is_protected(
+                        branch.name, self.keeper.protected_branches
+                    ):
+                        continue
+                    if current_branch and branch.name == current_branch:
+                        continue
                     if branch.is_worktree:
                         if is_force or WorktreeService.is_worktree_removable(branch):
                             worktrees.append(branch)
                     elif (
-                        branch.worktree_is_orphaned
-                        or is_force
-                        or BranchValidationService.is_deletable(
-                            branch,
-                            self.keeper.protected_branches,
-                            allow_remote_deletion=self._remote_deletion_allowed(branch),
-                        )
+                        is_force
+                        and branch.status
+                        in (BranchStatus.STALE, BranchStatus.MERGED, BranchStatus.UNSTARTED)
+                    ) or BranchValidationService.is_deletable(
+                        branch,
+                        self.keeper.protected_branches,
+                        allow_remote_deletion=self._remote_deletion_allowed(branch),
                     ):
                         branches.append(branch)
 
@@ -1339,19 +1439,42 @@ class BranchKeeperApp(App):
                 self._show_deletion_failures(all_failed_branches, all_failed_worktrees)
                 return
 
-            # Remove deleted/removed items from our list
+            # Remove deleted/removed items from our list. When a paired branch is
+            # deleted locally-only (or remote delete was skipped/failed), keep it as a
+            # remote-only row so it does not vanish from All/Remote views.
             if all_deleted_branches or all_removed_worktrees:
                 self._loaded_views = {self.branch_view}
             deleted_names = set(all_deleted_branches)
             removed_paths = set(all_removed_worktrees)
+            effective_delete_remote = self.keeper.delete_remote and self.branch_view != "local"
+            remote_warning = self.keeper.git_service.last_deletion_warning
 
-            self._all_branches = [
-                b
-                for b in self._all_branches
-                if not (
-                    b.name in deleted_names or (b.is_worktree and b.worktree_path in removed_paths)
-                )
-            ]
+            updated_branches = []
+            for b in self._all_branches:
+                if b.is_worktree and b.worktree_path in removed_paths:
+                    continue
+                if b.name in deleted_names and not b.is_worktree:
+                    kept_remote = (
+                        b.has_local
+                        and b.has_remote
+                        and (
+                            not effective_delete_remote
+                            or not self._remote_deletion_allowed(b)
+                            or b.status != BranchStatus.MERGED
+                            or bool(remote_warning)
+                        )
+                    )
+                    if kept_remote:
+                        b.has_local = False
+                        b.in_worktree = False
+                        b.worktree_path = None
+                        updated_branches.append(b)
+                    continue
+                if not b.is_worktree and b.worktree_path in removed_paths:
+                    b.in_worktree = False
+                    b.worktree_path = None
+                updated_branches.append(b)
+            self._all_branches = updated_branches
 
             # Clear marks and refresh
             self.marked_branches.clear()
@@ -1362,12 +1485,19 @@ class BranchKeeperApp(App):
             # Show results
             if total_success > 0:
                 undo_hint = " (press u to undo)" if all_deleted_branches else ""
+                if remote_warning:
+                    self._set_status_message(remote_warning, severity="warning")
+                else:
+                    self._set_status_message(
+                        (
+                            f"Removed {len(all_removed_worktrees)} worktrees and "
+                            f"deleted {len(all_deleted_branches)} branches{undo_hint}"
+                        ),
+                        severity="success",
+                    )
+            elif not all_failed_branches and not all_failed_worktrees:
                 self._set_status_message(
-                    (
-                        f"Removed {len(all_removed_worktrees)} worktrees and "
-                        f"deleted {len(all_deleted_branches)} branches{undo_hint}"
-                    ),
-                    severity="success",
+                    "No eligible marked items could be deleted", severity="warning"
                 )
 
             self._show_deletion_failures(all_failed_branches, all_failed_worktrees)
@@ -1480,36 +1610,51 @@ class BranchKeeperApp(App):
             self._set_status_message("Restore cancelled")
             return
 
+        import shlex
+
         journal = self.keeper.git_service.deletion_journal
         restored, failed = restore_entries(
             self._repo_path(), entries, journal, include_remote=False
         )
 
+        modal_sections: list[str] = []
         if failed:
             failed_list = "\n".join(f"  • {branch}: {error}" for branch, error in failed)
-            self.push_screen(InfoScreen(f"Could not restore all branches:\n\n{failed_list}"))
+            modal_sections.append(f"Could not restore all branches:\n\n{failed_list}")
 
-        if restored:
-            self._set_status_message(
-                f"Restored {len(restored)} branch{'es' if len(restored) != 1 else ''}",
-                severity="success",
-            )
-
-        remote_deleted_entries = [entry for entry in entries if entry.get("remote_deleted")]
+        restored_set = set(restored)
+        remote_deleted_entries = [
+            entry
+            for entry in entries
+            if entry.get("remote_deleted") and entry["branch"] in restored_set
+        ]
         if remote_deleted_entries:
             commands = "\n".join(
-                f"git push {entry.get('remote', 'origin')} {entry['sha']}:refs/heads/{entry['branch']}"
+                shlex.join(
+                    [
+                        "git",
+                        "push",
+                        "--",
+                        entry.get("remote", "origin"),
+                        f"{entry['sha']}:refs/heads/{entry['branch']}",
+                    ]
+                )
                 for entry in remote_deleted_entries
             )
-            self.push_screen(
-                InfoScreen(
-                    f"Remote branches were deleted too. Restore them manually with:\n\n{commands}"
-                )
+            modal_sections.append(
+                f"Remote branches were deleted too. Restore them manually with:\n\n{commands}"
             )
+
+        if modal_sections:
+            self.push_screen(InfoScreen("\n\n".join(modal_sections)))
 
         if restored:
             # Re-analyze so restored branches appear in the table with fresh status/details.
             self.refresh_data()
+            self._set_status_message(
+                f"Restored {len(restored)} branch{'es' if len(restored) != 1 else ''}",
+                severity="success",
+            )
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         """Handle keyboard selection in DataTable (Enter deletes marked branches).
@@ -1555,7 +1700,7 @@ class BranchKeeperApp(App):
         if self._block_if_refreshing("sorting"):
             return
 
-        sort_options = ["age", "branch", "status"]
+        sort_options = ["age", "date", "branch", "status"]
         try:
             current_idx = sort_options.index(self.sort_column)
             next_idx = (current_idx + 1) % len(sort_options)
@@ -1569,7 +1714,7 @@ class BranchKeeperApp(App):
             self.sort_reverse = True
 
         # Update config with TUI sort settings (map "branch" to "name" for consistency with CLI)
-        sort_by_mapping = {"age": "age", "branch": "name", "status": "status"}
+        sort_by_mapping = {"age": "age", "date": "date", "branch": "name", "status": "status"}
         self.keeper.config.sort_by = sort_by_mapping[self.sort_column]
         self.keeper.config.sort_order = "desc" if self.sort_reverse else "asc"
 
@@ -1580,6 +1725,7 @@ class BranchKeeperApp(App):
 
         sort_name = {
             "age": "Age",
+            "date": "Date",
             "branch": "Branch Name",
             "status": "Status",
         }[self.sort_column]
@@ -1618,57 +1764,11 @@ class BranchKeeperApp(App):
                 self._apply_analysis_result(analysis, preserve_view=True)
                 self._set_status_message("No branches found", severity="warning")
 
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.exception("Error loading branches")
             error_msg = f"Error loading branches:\n\n{e!s}\n\nCheck the logs for more details."
-            self.push_screen(InfoScreen(error_msg))
-        finally:
-            self._set_refreshing(False)
-
-    @work(exclusive=True, thread=False)
-    async def load_additional_data(
-        self, cached_branches: list[BranchDetails] | None, branches_to_process: list[str]
-    ) -> None:
-        """Load branches with cached data as starting point, refresh unstable branches.
-
-        This is called when we have cached data but some branches need refreshing.
-        Keeps existing rows visible while the status bar reports refresh progress.
-
-        Args:
-            cached_branches: Previously cached branch details (can be None)
-            branches_to_process: List of branch names that need processing
-        """
-        self._set_refreshing(True)
-
-        try:
-            logger.debug(
-                f"Refreshing cached TUI data via shared analyzer; "
-                f"{len(branches_to_process)} branches need processing"
-            )
-            analysis = await asyncio.to_thread(
-                self.keeper.analyze_branches,
-                view=self.branch_view,
-                show_progress=False,
-                progress_callback=self._analysis_progress_callback,
-            )
-
-            if analysis.branches:
-                preserve_existing_rows = bool(self.branches)
-                self._apply_analysis_result(
-                    analysis,
-                    preserve_marks=preserve_existing_rows,
-                    preserve_view=preserve_existing_rows,
-                    mark_newly_deletable=True,
-                )
-            else:
-                self._apply_analysis_result(analysis, preserve_view=True)
-                self._set_status_message("No branches found", severity="warning")
-
-        except Exception as e:
-            logger.exception("Error loading additional branches")
-            error_msg = (
-                f"Error loading additional branches:\n\n{e!s}\n\nCheck the logs for more details."
-            )
             self.push_screen(InfoScreen(error_msg))
         finally:
             self._set_refreshing(False)
@@ -1738,6 +1838,8 @@ class BranchKeeperApp(App):
                 )
                 self._set_status_message("No branches found", severity="warning")
 
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.exception("Error refreshing")
             error_msg = (
@@ -1752,6 +1854,11 @@ class BranchKeeperApp(App):
     async def action_quit(self) -> None:
         """Override quit action to clean up resources before exiting."""
         try:
+            # Signal any in-flight background analysis / PR prefetch to abort first
+            # so asyncio.to_thread and ThreadPoolExecutor workers don't block shutdown.
+            if self.keeper and hasattr(self.keeper, "cancel"):
+                self.keeper.cancel()
+
             # Cancel all running workers before exit
             self.workers.cancel_all()
 

@@ -206,32 +206,32 @@ class TestGitServiceBranchDeletion:
     ):
         """Test deleting branch with protected remote."""
         service = GitOperations(git_repo_with_branches.working_dir, mock_config)
+        sha = git_repo_with_branches.heads["feature/test-feature"].commit.hexsha
 
-        # Mock has_remote_branch to return True, and mock the repo to simulate
-        # a protected branch error
         with (
             patch.object(service, "has_remote_branch", return_value=True),
+            patch.object(service, "get_live_remote_branch_sha", return_value=(sha, None)),
+            patch.object(service, "is_branch_merged", return_value=True),
+            patch.object(service, "_git_can_verify_deletion", return_value=True),
             patch.object(service, "_get_repo") as mock_get_repo,
         ):
-            mock_repo = git_repo_with_branches
-            mock_remote = Mock()
-            mock_remote.push.side_effect = git.exc.GitCommandError(
+            mock_repo = Mock()
+            mock_repo.heads = {"feature/test-feature": Mock(commit=Mock(hexsha=sha))}
+            mock_repo.git.push.side_effect = git.exc.GitCommandError(
                 "git push", status=1, stderr="remote: error: GH006: Protected branch"
             )
-
-            # Save original remote method
-            original_remote = mock_repo.remote
-            mock_repo.remote = Mock(return_value=mock_remote)
             mock_get_repo.return_value = mock_repo
 
-            git_repo_with_branches.git.checkout("main")
-            result = service.delete_branch("feature/test-feature", dry_run=False)
+            result = service.delete_branch(
+                "feature/test-feature", dry_run=False, delete_remote=True
+            )
 
-            # Restore original remote method
-            mock_repo.remote = original_remote
-
-            # Should still return True (local deletion succeeded)
+            # Local deletion succeeded; remote push rejection is surfaced as partial success
             assert result is True
+            mock_repo.delete_head.assert_called_once_with("feature/test-feature")
+            mock_repo.git.push.assert_called_once()
+            assert service.last_deletion_warning is not None
+            assert "Protected branch" in service.last_deletion_warning
 
 
 class TestGitServiceBranchStatusDetails:

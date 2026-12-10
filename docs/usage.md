@@ -11,14 +11,15 @@ git-branch-keeper [OPTIONS]
 ```
 
 **Display Options:**
-- `--filter {all,merged,stale}` - Filter branches by status (default: all)
-- `--sort-by {name,age,status}` - Sort branches by field (default: age)
-- `--sort-order {asc,desc}` - Sort order (default: desc)
+- `--filter {all,merged,stale,active,unstarted}` - Filter branches by status (default: all)
+- `--sort-by {name,age,status,date}` - Sort branches by field (default: age)
+- `--sort-order {asc,desc}` - Sort order (default: asc)
 - `--stale-days N` - Days before branch is stale (default: 30)
 
 **Mode Options:**
-- `--interactive` - Launch the TUI (default for TTY)
+- `--interactive` - Launch the TUI (default when stdin and stdout are TTYs)
 - `--cli` / `--no-interactive` - Use plain CLI output (read-only unless cleanup is requested)
+- `--json` - Emit a machine-readable read-only JSON report (cannot be combined with `--delete`, `--cleanup`, `--force`, or `--interactive`)
 - `--delete` - Cleanup/delete eligible branches in CLI mode (prompts unless `--force` is used)
 - `--cleanup` - Deprecated alias for `--delete`
 - `--dry-run` - Preview cleanup candidates without deleting or prompting
@@ -26,10 +27,13 @@ git-branch-keeper [OPTIONS]
 - `--no-remote-branches` - Only analyze branches that exist locally (default: remote-only branches are analyzed and shown)
 - `--force` - Delete without confirmation (legacy behavior: also implies `--delete`; use with caution!). It skips the prompt only: branches and worktrees with uncommitted changes are still skipped
 - `--refresh` - Fetch/prune the selected remote, bypass cache, and refresh all data
+- `--workers N` - Maximum parallel worker threads for branch analysis
+- `--sequential` - Disable parallel analysis (run sequentially for debugging)
 
 **Subcommands:**
-- `undo [BRANCH]` - Restore a deleted branch from the journal (most recent if no name given)
+- `undo [BRANCH]` - Restore the most recent deletion batch from the journal, or a specific branch by name
 - `undo --list` - List recent deletions for this repository
+- `schema` - Print the JSON Schema for `--json` output
 
 **Configuration:**
 - `-c, --config PATH` - Path to config file
@@ -148,7 +152,7 @@ git-branch-keeper --filter merged
 Every branch deletion is recorded in a journal at `~/.git-branch-keeper/deletions.jsonl`, including the branch's tip commit SHA. As long as the commit still exists in your repository (retention depends on reflogs and garbage-collection settings), you can restore it:
 
 ```bash
-# Restore the most recently deleted branch
+# Restore the most recent deletion batch
 git-branch-keeper undo
 
 # Restore a specific branch by name
@@ -158,7 +162,7 @@ git-branch-keeper undo feature/my-branch
 git-branch-keeper undo --list
 ```
 
-Running `undo` repeatedly walks back through the deletion history, restoring one branch at a time. If the remote branch was also deleted, `undo` offers to push it back (or prints the `git push` command to do it manually).
+Running `undo` without a branch name restores the most recent deletion batch (or a single branch if you pass its name); running it repeatedly walks back through older batches. In CLI mode, if a deleted remote branch was recorded, `undo` prints the exact `git push` command (or offers to push it back when interactive); in the TUI (`u`), undo restores local branches and shows the `git push` command for any deleted remotes.
 
 ### What Gets Protected
 
@@ -179,15 +183,12 @@ worktrees that are neither the main working tree nor the one you're standing in.
 
 ## ⚙️ Configuration
 
-Create a configuration file to customize behavior. The tool looks for config files in this order:
+Create a configuration file to customize behavior. The tool loads config files as follows:
 
-1. Path specified with `--config` flag
-2. `git-branch-keeper.json` in current directory
-3. `.git-branch-keeper.json` in home directory
+1. Path specified with `--config` flag (explicitly trusted; stops startup if invalid or missing)
+2. Otherwise, `~/.git-branch-keeper.json` in your home directory merged with `git-branch-keeper.json` in the current repository
 
-The first file found is loaded. Explicit CLI values override file values; `--protected`
-and `--ignore` add entries to the configured lists. Invalid or missing explicitly
-selected files stop startup. Saved settings cannot enable `--force` or remote deletion.
+Repository-local `git-branch-keeper.json` is treated as untrusted: it cannot set `github_token`, and its `protected_branches` are unioned with (never remove) your home config's `protected_branches`. Explicit CLI values override file values; `--protected` and `--ignore` add entries to the configured lists. Unknown keys or unresolved `$VAR` placeholders are rejected. Saved settings cannot enable `--force` or remote deletion.
 
 When GitHub protection is configured, API failures block deletion until verification
 succeeds. For local branches with matching remotes, remote cleanup requires the live
@@ -205,7 +206,7 @@ blocks the operation for review; pushes use a lease to preserve concurrent updat
         "staging"
     ],
     "stale_days": 30,
-    "github_token": "${GITHUB_TOKEN}"
+    "github_token": null
 }
 ```
 
@@ -213,12 +214,19 @@ blocks the operation for review; pushes use a lease to preserve concurrent updat
 
 | Option | Type | Description | Default |
 |--------|------|-------------|---------|
+| `main_branch` | string | Primary branch name used for merge detection | `"main"` |
 | `protected_branches` | array | Branches never to delete | `["main", "master"]` |
 | `ignore_patterns` | array | Glob patterns to ignore | `[]` |
 | `stale_days` | integer | Days before branch is stale | `30` |
-| `github_token` | string | GitHub personal access token. If omitted, GBK also tries `GITHUB_TOKEN`, `GH_TOKEN`, then `gh auth token` | `null` |
+| `status_filter` | string | Default branch filter (`all`, `merged`, `stale`, `active`, `unstarted`) | `"all"` |
+| `sort_by` | string | Default sort field (`name`, `age`, `status`, `date`) | `"age"` |
+| `sort_order` | string | Default sort order (`asc`, `desc`) | `"asc"` |
+| `github_token` | string \| null | GitHub personal access token (ignored in repo-local config; prefer `GITHUB_TOKEN`/`GH_TOKEN` or `gh auth token`) | `null` |
 | `squash_scan_limit` | integer | First-parent commits on main to scan for exact squash patch-id matches | `500` |
+| `max_prs_to_fetch` | integer | Maximum closed PRs to prefetch per refresh | `200` |
 | `include_remote_branches` | boolean | Analyze and show remote-only branches; deletion still requires remote opt-in | `true` |
+| `workers` | integer \| null | Maximum parallel worker threads (capped at 64) | `null` (auto) |
+| `sequential` | boolean | Run branch analysis sequentially | `false` |
 
 ### GitHub Auth Setup (Optional)
 
@@ -238,7 +246,7 @@ blocks the operation for review; pushes use a lease to preserve concurrent updat
 
 #### Setup Instructions (for GitHub repos):
 
-Choose one auth source. GBK tries them in this order: config `github_token`, `GITHUB_TOKEN`, `GH_TOKEN`, then `gh auth token`.
+Choose one auth source. GBK tries them in this order: `GITHUB_TOKEN`, `GH_TOKEN`, trusted config `github_token`, then `gh auth token`.
 
 1. **Use the GitHub CLI**
    ```bash

@@ -46,7 +46,8 @@ class TestRemoteDeletionOptIn:
 
         assert result is True
         mock_repo.delete_head.assert_called_once()  # local deletion happened
-        mock_remote.push.assert_not_called()  # remote was kept
+        mock_repo.git.push.assert_not_called()  # remote was kept
+        mock_remote.push.assert_not_called()
 
         entry = ops.deletion_journal.deletions()[-1]
         assert entry["had_remote"] is True

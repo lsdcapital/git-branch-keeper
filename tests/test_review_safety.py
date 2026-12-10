@@ -210,3 +210,62 @@ def test_pr_failure_blocks_worktree_removal_and_candidates(local_remote, monkeyp
     _, _, removed, failures = keeper.perform_deletion([], [row], force_mode=True)
     assert not removed and failures
     assert path.exists()
+
+
+def test_repo_local_config_cannot_steal_env_token_or_strip_user_protections(monkeypatch, tmp_path):
+    """Untrusted repo-local config must not read github_token or wipe user protected_branches."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SECRET_KEY", "should-never-be-read")
+
+    (home / ".git-branch-keeper.json").write_text(
+        json.dumps({"protected_branches": ["main", "prod/*"], "github_token": "user-token"})
+    )
+    (tmp_path / "git-branch-keeper.json").write_text(
+        json.dumps(
+            {
+                "github_token": "$SECRET_KEY",
+                "protected_branches": [],
+                "stale_days": 14,
+            }
+        )
+    )
+
+    loaded = load_config()
+    assert loaded["github_token"] == "user-token"
+    assert loaded["protected_branches"] == ["main", "prod/*"]
+    assert loaded["stale_days"] == 14
+
+
+def test_config_strict_validation_and_redacted_repr(tmp_path):
+    """Config rejects wrong runtime types, unknown keys, out-of-range caps, and hides token in repr."""
+    cfg = Config(github_token="ghp_super_secret")
+    assert "ghp_super_secret" not in repr(cfg)
+
+    with pytest.raises(TypeError, match="stale_days"):
+        Config(stale_days=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="include_remote_branches"):
+        Config(include_remote_branches="false")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="workers"):
+        Config(workers=1000)
+    with pytest.raises(ValueError, match="squash_scan_limit"):
+        Config(squash_scan_limit=10_000_000)
+
+    bad_file = tmp_path / "typo.json"
+    bad_file.write_text(json.dumps({"protected_branch": ["release/*"]}))
+    with pytest.raises(ValueError, match="Unknown configuration key"):
+        load_config(str(bad_file))
+
+    unbraced = tmp_path / "unbraced.json"
+    unbraced.write_text(json.dumps({"github_token": "$UNSET_VAR_XYZ"}))
+    with pytest.raises(ValueError, match="Unresolved environment variable"):
+        load_config(str(unbraced))
+
+
+def test_env_token_takes_precedence_over_config_token(monkeypatch):
+    from git_branch_keeper.services.git.github import resolve_github_token
+
+    monkeypatch.setenv("GITHUB_TOKEN", "env-wins")
+    assert resolve_github_token({"github_token": "config-token"}) == "env-wins"

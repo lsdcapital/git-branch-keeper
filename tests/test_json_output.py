@@ -137,12 +137,13 @@ def test_merged_remote_only_json_action_requires_remote_flag():
                         "git",
                         "push",
                         "--force-with-lease=refs/heads/feature/remote-only:" + "a" * 40,
+                        "--",
                         "upstream",
                         ":refs/heads/feature/remote-only",
                     ],
                     "shell": "git push --force-with-lease=refs/heads/feature/remote-only:"
                     + "a" * 40
-                    + " upstream :refs/heads/feature/remote-only",
+                    + " -- upstream :refs/heads/feature/remote-only",
                 }
             ],
         }
@@ -233,7 +234,7 @@ def test_json_local_delete_commands_are_leased_and_work(git_repo):
         name="feature/x",
         last_commit_date="2024-01-01",
         age_days=10,
-        status=BranchStatus.STALE,
+        status=BranchStatus.MERGED,
         modified_files=False,
         untracked_files=False,
         staged_files=False,
@@ -264,3 +265,36 @@ def test_json_local_delete_commands_are_leased_and_work(git_repo):
     git_repo.git.fetch("--prune")
     assert "feature/x" not in [h.name for h in git_repo.heads]
     assert "origin/feature/x" not in [r.name for r in git_repo.remote().refs]
+
+
+def test_recommended_actions_remove_worktree_before_branch_delete(git_repo, tmp_path):
+    """remove_worktree must precede branch deletion in recommended_actions."""
+    git_repo.git.checkout("-b", "feature/wt-merged")
+    git_repo.git.commit("--allow-empty", "-m", "work")
+    git_repo.git.checkout("main")
+    git_repo.git.merge("--no-ff", "feature/wt-merged", "-m", "merge")
+    wt = tmp_path / "wt-merged"
+    git_repo.git.worktree("add", str(wt), "feature/wt-merged")
+
+    keeper = BranchKeeper(
+        git_repo.working_dir,
+        {
+            "main_branch": "main",
+            "protected_branches": ["main"],
+            "stale_days": 30,
+            "ignore_patterns": [],
+            "github_token": None,
+            "remote_branches": False,
+            "refresh": True,
+        },
+    )
+    analysis = keeper.analyze_branches(show_progress=False)
+    payload = analysis_to_dict(keeper, analysis)
+    actions = [
+        a["type"]
+        for a in payload["recommended_actions"]
+        if a["branch"] == "feature/wt-merged" or a.get("worktree_path") == str(wt)
+    ]
+    assert "remove_worktree" in actions
+    assert "delete_local_branch" in actions
+    assert actions.index("remove_worktree") < actions.index("delete_local_branch")

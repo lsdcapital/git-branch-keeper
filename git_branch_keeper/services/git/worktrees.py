@@ -14,6 +14,7 @@ import git
 from git_branch_keeper.exceptions import GIT_ERRORS
 from git_branch_keeper.models.branch import BranchDetails, BranchStatus
 from git_branch_keeper.models.worktree import WorktreeInfo
+from git_branch_keeper.utils.git_status import parse_git_status_porcelain
 from git_branch_keeper.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -32,6 +33,7 @@ class WorktreeService:
         self._worktree_info: list[WorktreeInfo] | None = None  # Cache for worktree information
         self._cache_lock = Lock()  # Thread safety for cache access
         self._cleanup_lock = Lock()  # Avoid concurrent self-healing prune attempts
+        self._active_temp_worktrees: set[str] = set()  # Process-owned temp worktrees in use
         self._current_path: str | None = None  # Cache for the running worktree's path
         self._current_path_resolved = False
         self._current_path_lock = Lock()
@@ -210,21 +212,54 @@ class WorktreeService:
         except GIT_ERRORS:
             return False
 
+    def _remove_worktree_admin_entry(self, repo, path: str) -> bool:
+        """Remove only the single git worktree admin dir pointing at ``path``.
+
+        Avoids running global ``git worktree prune --expire=now``, which would also
+        prune unrelated temporarily unmounted user worktrees.
+        """
+        worktrees_admin_dir = os.path.join(repo.common_dir, "worktrees")
+        if not os.path.isdir(worktrees_admin_dir):
+            return False
+
+        target_gitdir = os.path.realpath(os.path.join(path, ".git"))
+        removed = False
+        for entry_name in os.listdir(worktrees_admin_dir):
+            entry_dir = os.path.join(worktrees_admin_dir, entry_name)
+            gitdir_file = os.path.join(entry_dir, "gitdir")
+            if not os.path.isfile(gitdir_file):
+                continue
+            if os.path.exists(os.path.join(entry_dir, "locked")):
+                continue
+            try:
+                with open(gitdir_file, encoding="utf-8") as f:
+                    recorded = f.read().strip()
+            except OSError:
+                continue
+            if os.path.realpath(recorded) == target_gitdir:
+                shutil.rmtree(entry_dir, ignore_errors=True)
+                removed = True
+        return removed
+
     def _cleanup_stale_gbk_temp_worktree(self, path: str) -> bool:
         """Remove stale GBK temp worktree files/metadata if safe to do so."""
         if not self._is_gbk_temp_worktree_path(path):
             return False
 
+        real_path = os.path.realpath(path)
         with self._cleanup_lock:
+            if real_path in self._active_temp_worktrees:
+                return False
             try:
                 if os.path.exists(path):
                     shutil.rmtree(path, ignore_errors=True)
 
                 repo = self._get_repo()
-                repo.git.worktree("prune", "--expire=now")
-                logger.info(f"Pruned stale GBK temporary worktree metadata at {path}")
-                self.clear_cache()
-                return True
+                removed = self._remove_worktree_admin_entry(repo, path)
+                if removed:
+                    logger.info(f"Pruned stale GBK temporary worktree metadata at {path}")
+                    self.clear_cache()
+                return removed
             except (*GIT_ERRORS, OSError) as e:
                 logger.debug(f"Could not prune stale GBK temporary worktree {path}: {e}")
                 return False
@@ -235,6 +270,9 @@ class WorktreeService:
         for worktree in worktree_list:
             if not self._is_gbk_temp_worktree_path(worktree.path):
                 continue
+            with self._cleanup_lock:
+                if os.path.realpath(worktree.path) in self._active_temp_worktrees:
+                    continue
             if worktree.is_orphaned or not self._is_valid_git_worktree(worktree.path):
                 cleaned = self._cleanup_stale_gbk_temp_worktree(worktree.path) or cleaned
         return cleaned
@@ -334,7 +372,7 @@ class WorktreeService:
                             "to prune stale worktree registrations only; this directory's "
                             "files will be kept."
                         )
-                    repo.git.worktree("prune", "--expire=now")
+                    self._remove_worktree_admin_entry(repo, path)
                     self.clear_cache()
                     remaining = self._parse_worktree_info(repo.git.worktree("list", "--porcelain"))
                     if any(os.path.realpath(wt.path) == os.path.realpath(path) for wt in remaining):
@@ -344,9 +382,10 @@ class WorktreeService:
                         )
                     logger.info(f"Pruned stale worktree registration at {path}; files preserved")
                     return True, None
-            args = ["remove", path]
+            args = ["remove"]
             if force:
                 args.append("--force")
+            args.extend(["--", path])
 
             repo.git.worktree(*args)
             logger.info(f"Removed worktree at {path}")
@@ -429,42 +468,7 @@ class WorktreeService:
             # Use git -C <path> to run command in that directory
             repo = self._get_repo()
             status = repo.git.execute(["git", "-C", worktree_path, "status", "--porcelain"])
-
-            # Parse porcelain format: XY filename
-            # X = index status (first char), Y = working tree status (second char)
-            has_modified = False
-            has_untracked = False
-            has_staged = False
-
-            for line in status.split("\n"):
-                if not line:
-                    continue
-
-                # Get the two-character status code
-                if len(line) < 2:
-                    continue
-
-                index_status = line[0]  # Staged changes
-                worktree_status = line[1]  # Working tree changes
-
-                # Untracked files
-                if line.startswith("??"):
-                    has_untracked = True
-                    continue
-
-                # Check for staged changes (index status is not space)
-                if index_status != " ":
-                    has_staged = True
-
-                # Check for working tree changes (worktree status is not space)
-                if worktree_status != " ":
-                    has_modified = True
-
-            return {
-                "modified": has_modified,
-                "untracked": has_untracked,
-                "staged": has_staged,
-            }
+            return parse_git_status_porcelain(status)
         except git.exc.GitCommandError as e:
             # Extract detailed error information from GitCommandError
             stderr = (e.stderr if hasattr(e, "stderr") else str(e)).strip()
@@ -511,16 +515,20 @@ class WorktreeService:
                 status = repo.git.execute(["git", "-C", temp_path, "status"])
         """
         temp_dir = None
+        real_temp_dir = None
         try:
             # Create a temporary directory for the worktree
             # Sanitize branch name to avoid issues with slashes in branch names (e.g., feat/branch-name)
             sanitized_name = branch_name.replace("/", "-")
             temp_dir = tempfile.mkdtemp(prefix=f"gbk-{sanitized_name}-")
+            real_temp_dir = os.path.realpath(temp_dir)
+            with self._cleanup_lock:
+                self._active_temp_worktrees.add(real_temp_dir)
             logger.debug(f"Created temp directory: {temp_dir}")
 
             # Create worktree in temp directory
             repo = self._get_repo()
-            repo.git.worktree("add", temp_dir, branch_name)
+            repo.git.worktree("add", "--", temp_dir, branch_name)
             logger.debug(f"Created worktree at {temp_dir} for branch {branch_name}")
 
             yield temp_dir
@@ -531,7 +539,7 @@ class WorktreeService:
                 try:
                     logger.debug(f"Removing worktree at {temp_dir}")
                     repo = self._get_repo()
-                    repo.git.worktree("remove", temp_dir, "--force")
+                    repo.git.worktree("remove", "--force", "--", temp_dir)
                 except GIT_ERRORS as cleanup_error:
                     logger.debug(f"Error removing worktree {temp_dir}: {cleanup_error}")
 
@@ -540,6 +548,9 @@ class WorktreeService:
                     shutil.rmtree(temp_dir, ignore_errors=True)
                 except OSError as dir_error:
                     logger.debug(f"Error removing temp directory {temp_dir}: {dir_error}")
+            if real_temp_dir:
+                with self._cleanup_lock:
+                    self._active_temp_worktrees.discard(real_temp_dir)
 
     @staticmethod
     def is_worktree_removable(branch: BranchDetails) -> bool:
@@ -558,7 +569,9 @@ class WorktreeService:
         # Worktree is removable if:
         # 1. It's orphaned (directory doesn't exist) - check notes for [ORPHANED]
         # 2. OR the parent branch is stale/merged (same status as parent)
-        is_orphaned = branch.notes and "[ORPHANED]" in branch.notes
+        is_orphaned = bool(branch.worktree_is_orphaned) or bool(
+            branch.notes and branch.notes.startswith("[ORPHANED] ")
+        )
         is_stale_or_merged = branch.status in [BranchStatus.STALE, BranchStatus.MERGED]
 
         return is_orphaned or is_stale_or_merged

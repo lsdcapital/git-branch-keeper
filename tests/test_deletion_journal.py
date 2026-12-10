@@ -204,3 +204,73 @@ class TestUndo:
         assert "feature/to-merge" in restored_names
         assert "stale/old-branch" in restored_names
         restored_repo.close()
+
+    def test_non_dict_journal_line_does_not_abort_newer_entries(self, journal_file):
+        journal = DeletionJournal("/repo/a", journal_file=journal_file)
+        journal.record_deletion("first", "a" * 40, had_remote=False, remote_deleted=False)
+        with open(journal_file, "a", encoding="utf-8") as f:
+            f.write("null\n123\n[]\n")
+        journal.record_deletion("second", "b" * 40, had_remote=False, remote_deleted=False)
+
+        assert [e["branch"] for e in journal.deletions()] == ["first", "second"]
+
+    def test_journal_repo_key_resolves_from_subdirectory(self, git_repo, journal_file):
+        subdir = Path(git_repo.working_dir) / "nested" / "dir"
+        subdir.mkdir(parents=True)
+        root_journal = DeletionJournal(git_repo.working_dir, journal_file=journal_file)
+        sub_journal = DeletionJournal(str(subdir), journal_file=journal_file)
+
+        assert root_journal.repo_path == sub_journal.repo_path
+
+    def test_pick_latest_batch_handles_legacy_none_batch_id(self, git_repo_with_branches):
+        repo = git_repo_with_branches
+        sha = repo.heads["feature/to-merge"].commit.hexsha
+        repo.git.branch("-D", "feature/to-merge")
+        legacy = [{"branch": "feature/to-merge", "sha": sha, "batch_id": None}]
+
+        picked = pick_latest_batch(legacy, repo)
+        assert len(picked) == 1
+        assert picked[0]["branch"] == "feature/to-merge"
+
+    def test_restore_entry_rejects_unsafe_branch_and_sha(self, git_repo, journal_file):
+        journal = DeletionJournal(git_repo.working_dir, journal_file=journal_file)
+        ok, err = restore_entry(
+            git_repo.working_dir,
+            {"branch": "refs/heads/main", "sha": "a" * 40},
+            journal,
+        )
+        assert ok is False
+        assert "unsafe" in (err or "").lower()
+
+        ok2, err2 = restore_entry(
+            git_repo.working_dir,
+            {"branch": "feat/ok", "sha": "+HEAD"},
+            journal,
+        )
+        assert ok2 is False
+        assert "invalid commit sha" in (err2 or "").lower()
+
+    def test_restore_entry_remote_push_refuses_to_overwrite_recreated_remote(
+        self, git_repo_with_branches, journal_file
+    ):
+        repo = git_repo_with_branches
+        repo.git.push("origin", "main")
+        deleted_sha = repo.heads["feature/to-merge"].commit.hexsha
+        # Someone recreated `feature/to-merge` on origin pointing at a different commit.
+        repo.git.push("origin", "main:refs/heads/feature/to-merge")
+        repo.git.branch("-D", "feature/to-merge")
+
+        # Recreate/keep the remote branch with a different commit so undo must fail closed.
+        journal = DeletionJournal(repo.working_dir, journal_file=journal_file)
+        entry = {
+            "branch": "feature/to-merge",
+            "sha": deleted_sha,
+            "had_local": True,
+            "had_remote": True,
+            "remote_deleted": True,
+            "remote": "origin",
+            "batch_id": "b1",
+        }
+        ok, err = restore_entry(repo.working_dir, entry, journal, include_remote=True)
+        assert ok is False
+        assert "remote push failed" in (err or "").lower()

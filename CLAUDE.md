@@ -336,9 +336,10 @@ actual remote after the last fetch is preserved. Successful deletion journals th
 with `remote_deleted=true`; `undo` can recreate the local branch and optionally push the
 remote ref back.
 
-**The temp-worktree probe is skipped** for them (`get_branch_status_details`). A branch
-with no local checkout cannot have uncommitted work, and the probe costs a checkout per
-branch - running it for 38 remote branches would make GBK unusable.
+**Existing working trees only (`get_branch_status_details`).** Uncommitted changes live
+in a working tree, not a ref, so `get_branch_status_details` only inspects the current
+checkout and any existing linked worktrees — never spawning temporary worktrees for
+remote-only or non-checked-out local branches.
 
 **`cache_service._get_current_branch_states()` must enumerate the same namespace** as
 `_get_filtered_branches()`, which is why `CacheService` takes `include_remote`. If it
@@ -381,10 +382,9 @@ worktree list, and `GitOperations` injects a single `WorktreeService` into
 refresh would be invisible to one of them. Before anything destructive, re-read
 with `refresh=True`: analysis caches worktree membership and the TUI then sits on
 it for as long as the user takes to review. `BranchKeeper.delete_branch()`
-refreshes twice — before the status probe (which would otherwise fail with
-`already used by worktree at ...` while trying to build a temp worktree) and again
-immediately before the delete. See `tests/test_worktree_toctou.py` and
-`tests/test_worktree_linked_checkout.py`.
+refreshes twice — before the status probe (so any newly created worktree is seen
+and inspected) and again immediately before the delete. See `tests/test_worktree_toctou.py`
+and `tests/test_worktree_linked_checkout.py`.
 
 ### Deletion Safety
 

@@ -1,44 +1,6 @@
 """Tests for branch status detection (M/U/S indicators)."""
 
-
-def parse_git_status_porcelain(status_output: str) -> dict:
-    """Helper function that replicates the git status parsing logic from the code.
-
-    This is the exact logic used in:
-    - worktrees.py: get_worktree_status_details()
-    - branch_queries.py: get_branch_status_details()
-    """
-    has_modified = False
-    has_untracked = False
-    has_staged = False
-
-    for line in status_output.split("\n"):
-        if not line:
-            continue
-        if len(line) < 2:
-            continue
-
-        index_status = line[0]  # Staged changes
-        worktree_status = line[1]  # Working tree changes
-
-        # Untracked files
-        if line.startswith("??"):
-            has_untracked = True
-            continue
-
-        # Check for staged changes (index status is not space)
-        if index_status != " ":
-            has_staged = True
-
-        # Check for working tree changes (worktree status is not space)
-        if worktree_status != " ":
-            has_modified = True
-
-    return {
-        "modified": has_modified,
-        "untracked": has_untracked,
-        "staged": has_staged,
-    }
+from git_branch_keeper.utils.git_status import parse_git_status_porcelain
 
 
 class TestGitStatusParsing:

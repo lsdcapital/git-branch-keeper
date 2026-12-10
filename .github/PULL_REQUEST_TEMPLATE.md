@@ -51,9 +51,10 @@ Add screenshots or terminal output showing the changes, especially for UI change
 ## Code Quality Checklist
 
 - [ ] Code follows the project's style guidelines
-- [ ] Ran `black .` to format code
-- [ ] Ran `ruff check .` and fixed any issues
-- [ ] Ran `mypy git_branch_keeper` and addressed type issues
+- [ ] Ran `uv run black --check .` to verify formatting
+- [ ] Ran `uv run ruff check .` and fixed any issues
+- [ ] Ran `uv run mypy git_branch_keeper tests` and addressed type issues
+- [ ] Ran `uv run pytest` and verified all tests pass
 - [ ] Added docstrings for new functions/classes
 - [ ] Updated CHANGELOG.md with changes
 - [ ] Updated documentation if needed

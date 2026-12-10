@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fnmatch import fnmatch
+from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING
 
 from rich.console import Console
@@ -21,12 +21,17 @@ logger = get_logger(__name__)
 def merged_pr_is_proof(pr_info: dict, main_branch: str) -> bool:
     """Whether a merged PR proves the branch's current work is in main.
 
-    All three must hold. `head_matches_local` is None when the comparison could not
-    run, and "could not verify" is not proof. The base must be main: a stacked PR
-    merged into `feat-a` says nothing about main if `feat-a` never lands.
+    All conditions must hold:
+    - No open PRs on the branch (`count == 0`) and no PR verification error.
+    - `merged` is True.
+    - `head_matches_local` is True (`None` means unverified, not proof).
+    - `base_ref` equals `main_branch`: a stacked PR merged into `feat-a` says
+      nothing about main if `feat-a` never lands.
     """
     return (
-        pr_info.get("merged") is True
+        pr_info.get("count", 0) == 0
+        and not pr_info.get("error")
+        and pr_info.get("merged") is True
         and pr_info.get("head_matches_local") is True
         and pr_info.get("base_ref") == main_branch
     )
@@ -78,6 +83,9 @@ class BranchStatusService:
             pr_info = pr_data[branch_name]
             if pr_info.get("error"):
                 return BranchStatus.ACTIVE
+            if pr_info.get("count", 0) > 0:
+                logger.debug(f"Branch {branch_name} marked as active (has open PRs)")
+                return BranchStatus.ACTIVE
             # Anything short of proof falls through to the git-native checks below
             # rather than being trusted - if the branch really is merged, those will
             # say so anyway.
@@ -89,9 +97,6 @@ class BranchStatusService:
                     f"Branch {branch_name} had PR closed without merging; "
                     "falling through to local Git status"
                 )
-            if pr_info.get("count", 0) > 0:
-                logger.debug(f"Branch {branch_name} marked as active (has open PRs)")
-                return BranchStatus.ACTIVE
 
         # A branch created from main that never moved was never merged - there was
         # nothing to merge. Checked before the git-native detection below because
@@ -126,4 +131,4 @@ class BranchStatusService:
 
     def should_ignore_branch(self, branch_name: str) -> bool:
         """Check if a branch should be ignored based on ignore patterns."""
-        return any(fnmatch(branch_name, pattern) for pattern in self.ignore_patterns)
+        return any(fnmatchcase(branch_name, pattern) for pattern in self.ignore_patterns)

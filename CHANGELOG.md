@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Hardened deletion safety, canonical ref resolution, protected-branch enforcement, and live pre-deletion checks across local branches, remotes, and worktrees.
+- Hardened GitHub PR verification, thread-safe API access, remote URL parsing, and Rich markup/hyperlink escaping.
+- Hardened configuration loading: repo-local config is treated as untrusted (cannot set `github_token` or weaken home `protected_branches`), unknown keys and unresolved `$VAR` placeholders are rejected, and numeric limits are bounded.
+- Hardened cache file locking/atomicity and deletion journal / `undo` reliability (including remote-only journal entries and `--force-with-lease` restores).
+- Fixed TUI marking/refresh/deletion feedback, CLI `--json` fail-closed validation, signal handling, logging file-descriptor leaks, and packaging sdist hygiene.
+
+### Changed
+- Eliminated N+1 refresh bottlenecks for large (400+ branch) repositories via batched GitHub PR prefetch, batched `git for-each-ref` + `--merged` snapshots, batched `git log -p | git patch-id --verbatim` squash scanning with single-flight locking, and O(1) TUI progress updates.
+
 ## [0.2.0] - 2026-10-24
 
 ### Added
@@ -19,9 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Remote auto-detection**: the remote is no longer hardcoded to `origin` — a single
   non-`origin` remote (e.g. `upstream`) is detected and used automatically
 - **Merged remote-only cleanup**: positively merged branches that exist only on the
-  selected remote are now recommended and marked for deletion by default. Stale or
-  unmerged remote-only refs remain protected; deletion re-verifies the merge, uses an
-  exact force-with-lease guard, and journals the tip for `undo`.
+  selected remote can now be cleaned up when remote deletion is explicitly enabled
+  (`--remote` in CLI, or `d` in TUI). Stale or unmerged remote-only refs remain protected;
+  deletion re-verifies the merge, uses an exact force-with-lease guard, and journals the
+  tip for `undo`.
 - TUI test coverage (pure marking-logic unit tests plus Textual `run_test` harness tests)
 
 ### Fixed
@@ -122,7 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bulk GitHub API requests
 - Background data loading in TUI
 
-## [0.1.0] - 2024-01-XX
+## [0.1.0] - 2024-01-01
 
 ### Added
 - Initial development version

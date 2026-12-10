@@ -364,7 +364,7 @@ class ConfirmScreen(BaseModal[bool]):
 
     def on_mount(self) -> None:
         dialog = self.query_one("#confirm-dialog", Vertical)
-        dialog.border_title = self.dialog_title
+        dialog.border_title = Content(self.dialog_title)
         if self.prompt.default_confirm:
             dialog.border_subtitle = f" Esc {self.cancel_label} · Enter/Y {self.confirm_label} "
         else:
@@ -411,7 +411,7 @@ class InfoScreen(BaseModal[None]):
                 yield Button("Close", variant="primary", id="close")
 
     def on_mount(self) -> None:
-        self.query_one("#info-dialog", Vertical).border_title = self.dialog_title
+        self.query_one("#info-dialog", Vertical).border_title = Content(self.dialog_title)
 
     def action_close(self) -> None:
         """Close the dialog."""
@@ -472,7 +472,7 @@ class TabbedInfoScreen(BaseModal[None]):
             with TabbedContent(id="tab-content"):
                 # Always include Info tab
                 with TabPane("Info", id="tab-info"):
-                    yield self._build_info_tab()
+                    yield ScrollableContainer(self._build_info_tab())
 
                 # Add status-specific tabs
                 has_uncommitted = (
@@ -554,6 +554,10 @@ class TabbedInfoScreen(BaseModal[None]):
 
         if BranchValidationService.is_protected(self.branch.name, self.keeper.protected_branches):
             blockers.append("Branch is protected")
+
+        current_branch = self.keeper._current_branch_name()
+        if current_branch and self.branch.name == current_branch:
+            blockers.append("Branch is currently checked out")
 
         if not self.branch.has_local and not (
             self.branch.has_remote and self.branch.status == BranchStatus.MERGED
@@ -753,20 +757,24 @@ class TabbedInfoScreen(BaseModal[None]):
                 parts.append(_m("[cyan]--- $v[/cyan]\n", v=filepath))
 
                 try:
-                    # Try to read file content
-                    if os.path.isfile(full_path):
+                    # Read bounded bytes/lines from regular non-symlink files only
+                    if os.path.isfile(full_path) and not os.path.islink(full_path):
                         with open(full_path, encoding="utf-8", errors="ignore") as f:
-                            file_content = f.read()
-
-                        # Limit content to first 50 lines to avoid huge output
-                        lines = file_content.split("\n")
-                        if len(lines) > 50:
+                            chunk = f.read(65_536)
+                        lines = chunk.splitlines()
+                        truncated_bytes = len(chunk) >= 65_536
+                        if len(lines) > 50 or truncated_bytes:
                             parts.append(Content("\n".join(lines[:50])))
-                            parts.append(
-                                _m("\n\n[dim]... ($v more lines)[/dim]\n", v=len(lines) - 50)
+                            extra = (
+                                f"... ({len(lines) - 50}+ more lines)"
+                                if len(lines) > 50
+                                else "... (truncated)"
                             )
+                            parts.append(_m("\n\n[dim]$v[/dim]\n", v=extra))
                         else:
-                            parts.append(Content(file_content))
+                            parts.append(Content(chunk))
+                    elif os.path.islink(full_path):
+                        parts.append(_m("[dim]<symlink>[/dim]\n"))
                     else:
                         parts.append(_m("[dim]<file not found>[/dim]\n"))
                 except OSError as e:
@@ -937,8 +945,10 @@ class TabbedInfoScreen(BaseModal[None]):
                 except GIT_ERRORS:
                     content = _m("[dim]Cannot compare with remote - remote may not exist[/dim]")
             else:
-                # For feature branches, show diff compared to main
-                diff = repo.git.diff(f"{self.main_branch}...{self.branch.name}")
+                # For feature branches (including remote-only), resolve canonical ref and pass `--`
+                rev = git_service.ref_resolver.resolve(self.branch.name, repo)
+                main_rev = git_service.ref_resolver.resolve(self.main_branch, repo)
+                diff = repo.git.diff(f"{main_rev}...{rev}", "--")
                 title = _m("[bold]Changes compared to $v[/bold]\n\n", v=self.main_branch)
                 if diff:
                     content = title + Content(diff)
@@ -951,7 +961,7 @@ class TabbedInfoScreen(BaseModal[None]):
 
     def on_mount(self) -> None:
         dialog = self.query_one("#tabbed-info-dialog", Vertical)
-        dialog.border_title = self.branch.name
+        dialog.border_title = Content(self.branch.name)
         dialog.border_subtitle = " esc = close "
 
     def action_switch_tab(self, index: int) -> None:

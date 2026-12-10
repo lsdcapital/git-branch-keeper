@@ -27,10 +27,10 @@ Examples:
 
 ### 1. Code Quality
 
-- [ ] All tests passing (when test suite is implemented)
-- [ ] Code formatted with Black: `black .`
-- [ ] Linting passes: `ruff check .`
-- [ ] Type checking passes: `mypy git_branch_keeper`
+- [ ] All tests passing: `uv run pytest`
+- [ ] Code formatted with Black: `uv run black --check .`
+- [ ] Linting passes: `uv run ruff check .`
+- [ ] Type checking passes: `uv run mypy git_branch_keeper tests`
 - [ ] No known critical bugs
 
 ### 2. Documentation
@@ -119,7 +119,7 @@ You have two options to trigger the release:
 
 1. Go to: https://github.com/lsdcapital/git-branch-keeper/actions/workflows/release.yml
 2. Click "Run workflow"
-3. Select the tag you just created (e.g., `v0.1.0`) or leave blank for latest
+3. Enter the `version_tag` you just created (e.g., `v0.2.1`) — required for manual dispatch
 4. Click "Run workflow" button
 5. Monitor the workflow execution
 
@@ -134,10 +134,11 @@ The workflow also auto-triggers when you push a `v*.*.*` tag. If you pushed the 
 ### 4. Monitor GitHub Actions
 
 The release workflow will:
+- ✅ Run formatting, linting, type checking, and pytest (`verify` job)
 - ✅ Build the package
 - ✅ Verify package with twine
-- ✅ Create a GitHub Release with auto-generated notes
-- ✅ Publish to PyPI using Trusted Publishers (no token needed)
+- ✅ Create a GitHub Release with auto-generated notes (marking prereleases automatically)
+- ✅ Publish to PyPI using Trusted Publishers when the repository variable `PUBLISH_TO_PYPI` is set to `'true'` (opt-in)
 
 Watch the workflow at: https://github.com/lsdcapital/git-branch-keeper/actions
 
@@ -244,7 +245,7 @@ Increment the PATCH version (e.g., 1.2.3 → 1.2.4).
 
 ### 4. Follow Normal Release Process
 
-Follow steps 2-9 from the normal release process.
+Follow steps 2-6 from the normal release process.
 
 ## Rollback Procedure
 
@@ -274,7 +275,8 @@ Mark the GitHub release as "pre-release" or add a warning in the description.
 
 | Version | Release Date | Notes |
 |---------|--------------|-------|
-| 0.1.0   | TBD          | Initial public release |
+| 0.2.0   | 2026-10-24   | Deletion journal & `undo`, TUI improvements, rebase/squash merge detection |
+| 0.1.0   | 2024-01-01   | Initial development release |
 
 ## Contact
 

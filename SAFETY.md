@@ -73,7 +73,7 @@ git-branch-keeper --cli --filter merged --delete --force
 
 ## ⚠️ Known Risks
 
-Based on the project's TODO.md, here are documented data loss risks:
+Based on the project's [docs/TODO.md](docs/TODO.md), here are documented data loss risks:
 
 ### 🔴 Critical Risks
 
@@ -89,7 +89,7 @@ Based on the project's TODO.md, here are documented data loss risks:
 
 3. **Branch checkout without proper isolation**
    - **Risk**: Status checks might affect working directory
-   - **Mitigation**: Tool uses git worktrees for isolated checks
+   - **Mitigation**: Tool inspects existing working trees directly without switching branches or creating temporary checkouts
    - **Your action**: Commit or stash changes before running
 
 ### 🟠 High Risks
@@ -284,7 +284,7 @@ If the remote branch was also deleted, `undo` will offer to push it back. This w
 - Tool uses multiple merge detection strategies
 - Some edge cases (complex rebases, manual merges) can be tricky
 - Always preview with `--dry-run` first
-- Report issues at: https://github.com/yourusername/git-branch-keeper/issues
+- Report issues at: https://github.com/lsdcapital/git-branch-keeper/issues
 
 ## ✅ Safety Checklist for Each Use
 
@@ -302,23 +302,26 @@ Before running a cleanup:
 
 ### TUI Mode
 
-- `✓` = Branch marked for deletion
-- `✗` = Branch not marked
-- Colors indicate status (green=safe, red=caution, etc.)
+- `✓` = Branch marked for deletion (or `✓!` when force-marked)
+- `★` = Protected branch
+- `→` = Current branch
+- `⎇` = Checked out in another worktree
+- Colors indicate status: green = active, cyan = merged, yellow = stale/blocked, blue = unstarted, red = eligible for cleanup
 
 ### CLI Mode
 
-Look for these indicators:
-- `[merged]` - Safe to delete
-- `[stale]` - Review carefully
-- `[active]` - Usually keep
-- `[has PR]` - Protected from deletion
+Look for these indicators in the table and summary:
+- `merged` - Confirmed merged into main
+- `stale` - Inactive beyond `stale_days` (review carefully)
+- `active` - Recent commits, not yet merged
+- `unstarted` - No unique commits on the branch
+- Red = Eligible for cleanup, Yellow = Blocked from cleanup
 
 ## 📚 Additional Resources
 
 - **README.md**: Installation and basic usage
 - **CLAUDE.md**: Developer guide and architecture
-- **TODO.md**: Known issues and future improvements
+- **docs/TODO.md**: Known issues and future improvements
 - **GitHub Issues**: Report bugs and request features
 
 ## 💡 Pro Tips
@@ -327,7 +330,7 @@ Look for these indicators:
 2. **Use ignore patterns**: Liberally add patterns for any branch naming conventions
 3. **Enable GitHub integration**: The extra PR protection is worth it
 4. **Check reflog often**: `git reflog` is your safety net
-5. **Document your patterns**: Comment your config file
+5. **Document your patterns**: Keep notes in your repo README (standard JSON does not allow comments)
 6. **Test filters**: Use `--filter` and `--dry-run` to test pattern matching
 7. **Trust the TUI**: Interactive mode is the safest way to clean up
 

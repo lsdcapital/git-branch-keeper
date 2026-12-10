@@ -77,7 +77,7 @@ def _deletion_scope(branch: BranchDetails, delete_remote: bool) -> str:
             if delete_remote and branch.has_remote and branch.status == BranchStatus.MERGED
             else "none"
         )
-    if branch.has_remote and delete_remote:
+    if branch.has_remote and delete_remote and branch.status == BranchStatus.MERGED:
         return "local-and-remote"
     if branch.has_remote:
         return "local-only-remote-kept"
@@ -99,6 +99,7 @@ def _branch_deletion_blockers(
     protected_branches: list[str],
     stale_days: int,
     delete_remote: bool,
+    current_branch: str | None = None,
 ) -> list[dict[str, str]]:
     """Return structured reasons a branch row is not branch-deletable."""
     blockers: list[dict[str, str]] = []
@@ -108,6 +109,13 @@ def _branch_deletion_blockers(
             _blocker(
                 "IS_WORKTREE_ROW",
                 "This row represents a worktree, not a local branch ref.",
+            )
+        )
+    elif current_branch and branch.name == current_branch:
+        blockers.append(
+            _blocker(
+                "CURRENT_BRANCH",
+                "Branch is currently checked out and cannot be deleted.",
             )
         )
     if not branch.has_local and not (branch.has_remote and branch.status == BranchStatus.MERGED):
@@ -415,11 +423,13 @@ def _branch_to_dict(
     """Serialize one BranchDetails row to a machine-readable shape."""
     stale_days = int(keeper.min_stale_days)
     github_enabled = keeper.github_service.is_enabled()
-    github_disabled_reason = (
-        "github_integration_unavailable"
-        if getattr(keeper.github_service, "github_token", None)
-        else "missing_github_token"
-    )
+    github_base_url = keeper._get_github_base_url()
+    if not github_base_url:
+        github_disabled_reason = "non_github_repository"
+    elif getattr(keeper.github_service, "github_token", None):
+        github_disabled_reason = "github_integration_unavailable"
+    else:
+        github_disabled_reason = "missing_github_token"
     comparison = keeper.git_service.get_comparison_to_main(branch.name, keeper.main_branch)
     worktree_blockers = _worktree_removal_blockers(branch)
 
@@ -433,12 +443,21 @@ def _branch_to_dict(
     if branch.worktree_path:
         worktree["path"] = branch.worktree_path
 
+    is_current = bool(current_branch and branch.name == current_branch and not branch.is_worktree)
+    is_deletable = (
+        not branch.is_worktree
+        and not is_current
+        and BranchValidationService.is_deletable(
+            branch,
+            protected_branches,
+            allow_remote_deletion=delete_remote,
+        )
+    )
+
     return {
         "name": branch.name,
         "kind": "worktree" if branch.is_worktree else "branch",
-        "is_current_branch": bool(
-            current_branch and branch.name == current_branch and not branch.is_worktree
-        ),
+        "is_current_branch": is_current,
         "status": branch.status.value,
         "last_commit_at": keeper.git_service.get_last_commit_at(branch.name),
         "age_days": branch.age_days,
@@ -453,11 +472,7 @@ def _branch_to_dict(
         "merge_detection": _merge_detection(branch),
         "worktree": worktree,
         "deletion": {
-            "deletable": BranchValidationService.is_deletable(
-                branch,
-                protected_branches,
-                allow_remote_deletion=delete_remote,
-            ),
+            "deletable": is_deletable,
             "reason": _deletion_reason(branch),
             "scope": _deletion_scope(branch, delete_remote),
             "blockers": _branch_deletion_blockers(
@@ -465,6 +480,7 @@ def _branch_to_dict(
                 protected_branches,
                 stale_days,
                 delete_remote,
+                current_branch=current_branch,
             ),
         },
         "confidence": _confidence(branch, github_enabled, comparison),
@@ -511,11 +527,17 @@ def _leased_delete_commands(
         if sha:
             commands.append(_command(["git", "update-ref", "-d", ref, sha]))
         else:
-            commands.append(_command(["git", "branch", "-d", branch.name]))
-    wants_remote = branch.has_remote and (not branch.has_local or delete_remote)
+            commands.append(_command(["git", "branch", "-d", "--", branch.name]))
+    wants_remote = (
+        branch.has_remote
+        and delete_remote
+        and (not branch.has_local or branch.status == BranchStatus.MERGED)
+    )
     if wants_remote and sha:
         commands.append(
-            _command(["git", "push", f"--force-with-lease={ref}:{sha}", remote_name, f":{ref}"])
+            _command(
+                ["git", "push", f"--force-with-lease={ref}:{sha}", "--", remote_name, f":{ref}"]
+            )
         )
     return commands
 
@@ -523,8 +545,35 @@ def _leased_delete_commands(
 def _recommended_actions(
     analysis: BranchAnalysisResult, delete_remote: bool, remote_name: str
 ) -> list[dict[str, Any]]:
-    """Return structured actions an agent may choose to apply later."""
+    """Return structured actions an agent may choose to apply later.
+
+    Worktree removals are emitted BEFORE branch deletions so executing actions in
+    order never runs `git update-ref -d` under an active worktree.
+    """
     actions: list[dict[str, Any]] = []
+
+    for worktree in analysis.removable_worktrees:
+        reason = (
+            "orphaned"
+            if worktree.worktree_is_orphaned
+            or (worktree.notes and worktree.notes.startswith("[ORPHANED] "))
+            else format_deletion_reason(worktree.status)
+        )
+        commands = []
+        if worktree.worktree_path:
+            commands.append(_command(["git", "worktree", "remove", "--", worktree.worktree_path]))
+
+        actions.append(
+            {
+                "type": "remove_worktree",
+                "branch": worktree.name,
+                "path": worktree.worktree_path or "unknown",
+                "reason": reason,
+                "destructive": True,
+                "requires_confirmation": True,
+                "commands": commands,
+            }
+        )
 
     for branch in analysis.deletable_branches:
         scope = _deletion_scope(branch, delete_remote)
@@ -536,44 +585,28 @@ def _recommended_actions(
 
         reason = format_deletion_reason(branch.status)
         commands = _leased_delete_commands(branch, delete_remote, remote_name)
+        if not commands:
+            continue
+
+        will_delete_remote = scope in ("remote-only", "local-and-remote") and bool(branch.tip_sha)
+        action_type = (
+            "delete_remote_branch"
+            if not branch.has_local
+            else ("delete_local_and_remote_branch" if will_delete_remote else "delete_local_branch")
+        )
+        effective_scope = (
+            "local-only-remote-kept"
+            if scope == "local-and-remote" and not will_delete_remote
+            else scope
+        )
 
         actions.append(
             {
                 "expected_sha": branch.tip_sha,
-                "type": (
-                    "delete_remote_branch"
-                    if not branch.has_local
-                    else (
-                        "delete_local_and_remote_branch"
-                        if delete_remote and branch.has_remote
-                        else "delete_local_branch"
-                    )
-                ),
+                "type": action_type,
                 "branch": branch.name,
                 "reason": reason,
-                "scope": scope,
-                "destructive": True,
-                "requires_confirmation": True,
-                "commands": commands,
-            }
-        )
-
-    for worktree in analysis.removable_worktrees:
-        reason = (
-            "orphaned"
-            if worktree.notes and "[ORPHANED]" in worktree.notes
-            else format_deletion_reason(worktree.status)
-        )
-        commands = []
-        if worktree.worktree_path:
-            commands.append(_command(["git", "worktree", "remove", worktree.worktree_path]))
-
-        actions.append(
-            {
-                "type": "remove_worktree",
-                "branch": worktree.name,
-                "path": worktree.worktree_path or "unknown",
-                "reason": reason,
+                "scope": effective_scope,
                 "destructive": True,
                 "requires_confirmation": True,
                 "commands": commands,
@@ -713,7 +746,9 @@ def schema_to_dict() -> dict[str, Any]:
             ],
             "deletion_blockers": [
                 "IS_WORKTREE_ROW",
+                "CURRENT_BRANCH",
                 "REMOTE_ONLY_BRANCH",
+                "REMOTE_DELETION_DISABLED",
                 "NO_UNIQUE_COMMITS",
                 "NOT_STALE_OR_MERGED",
                 "PROTECTED_BRANCH",

@@ -109,7 +109,7 @@ class TestCacheRefreshPersistence:
         assert before_midnight is not None
         assert before_midnight.age_days == 0
 
-        FrozenDateTime.current = datetime(2026, 7, 29, tzinfo=UTC)
+        monkeypatch.setattr(FrozenDateTime, "current", datetime(2026, 7, 29, tzinfo=UTC))
         after_midnight = cache.deserialize_branch(cached)
         assert after_midnight is not None
         assert after_midnight.age_days == 1
@@ -444,3 +444,36 @@ class TestCacheIsTiedToMain:
 
         assert service.load_cache("develop") == {}
         assert "feature/done" in service.load_cache("main")
+
+    def test_linked_worktree_shares_cache_file_with_main_repo(self, git_repo, tmp_path):
+        from git_branch_keeper.services.cache_service import CacheService
+
+        self._merged(git_repo)
+        wt_path = tmp_path / "linked-wt"
+        git_repo.git.worktree("add", str(wt_path), "feature/done")
+        main_cache = CacheService(git_repo.working_dir)
+        wt_cache = CacheService(str(wt_path))
+
+        assert main_cache.cache_file == wt_cache.cache_file
+
+    def test_remote_name_change_invalidates_cache(self, git_repo):
+        from git_branch_keeper.services.cache_service import CacheService
+
+        self._merged(git_repo)
+        origin_cache = self._cache_with_row(git_repo)
+        assert "feature/done" in origin_cache.load_cache("main")
+
+        upstream_cache = CacheService(git_repo.working_dir, remote_name="upstream")
+        assert upstream_cache.load_cache("main") == {}
+
+    def test_malformed_stable_entry_is_marked_stale_not_dropped(self, git_repo):
+        import json
+
+        self._merged(git_repo)
+        service = self._cache_with_row(git_repo)
+        raw = json.loads(service.cache_file.read_text(encoding="utf-8"))
+        # Corrupt the date so deserialize_branch() fails while basic keys remain.
+        raw["branches"]["feature/done"]["last_commit_date"] = "not-a-date"
+        service.cache_file.write_text(json.dumps(raw), encoding="utf-8")
+
+        assert "feature/done" in service.get_stale_branches(["feature/done"], "main")

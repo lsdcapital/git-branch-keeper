@@ -9,6 +9,7 @@ restored with `git-branch-keeper undo`.
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -57,7 +58,11 @@ class DeletionJournal:
         existing journals readable.
         """
         try:
-            common_dir = Path(git.Repo(repo_path).common_dir).resolve()
+            repo = git.Repo(repo_path, search_parent_directories=True)
+            try:
+                common_dir = Path(repo.common_dir).resolve()
+            finally:
+                repo.close()
             # Non-bare repositories: <main worktree>/.git -> <main worktree>
             if common_dir.name == ".git":
                 return str(common_dir.parent)
@@ -82,6 +87,7 @@ class DeletionJournal:
         remote_deleted: bool,
         remote_name: str = "origin",
         batch_id: str | None = None,
+        had_local: bool = True,
     ) -> None:
         """Record a branch deletion. Never raises - journaling must not block deletion."""
         self._append(
@@ -92,6 +98,7 @@ class DeletionJournal:
                 "batch_id": batch_id or self.new_batch_id(),
                 "branch": branch_name,
                 "sha": sha,
+                "had_local": had_local,
                 "had_remote": had_remote,
                 "remote_deleted": remote_deleted,
                 "remote": remote_name,
@@ -117,14 +124,20 @@ class DeletionJournal:
 
     def _append(self, entry: dict) -> None:
         try:
-            self.journal_file.parent.mkdir(parents=True, exist_ok=True)
+            self.journal_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             line = json.dumps(entry, sort_keys=True)
-            with open(self.journal_file, "a", encoding="utf-8") as f:
+            fd = os.open(
+                self.journal_file,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                0o600,
+            )
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
                 if HAS_FCNTL:
                     fcntl.flock(f.fileno(), fcntl.LOCK_EX)
                 try:
                     f.write(line + "\n")
                     f.flush()
+                    os.fsync(f.fileno())
                 finally:
                     if HAS_FCNTL:
                         fcntl.flock(f.fileno(), fcntl.LOCK_UN)
@@ -152,7 +165,18 @@ class DeletionJournal:
                         except json.JSONDecodeError:
                             logger.debug("Skipping corrupt journal line")
                             continue
-                        if entry.get("repo") == self.repo_path and entry.get("branch"):
+                        if not isinstance(entry, dict):
+                            logger.debug("Skipping non-object journal line")
+                            continue
+                        branch = entry.get("branch")
+                        sha = entry.get("sha")
+                        if (
+                            entry.get("repo") == self.repo_path
+                            and isinstance(branch, str)
+                            and branch
+                            and isinstance(sha, str)
+                            and sha
+                        ):
                             entries.append(entry)
                 finally:
                     if HAS_FCNTL:

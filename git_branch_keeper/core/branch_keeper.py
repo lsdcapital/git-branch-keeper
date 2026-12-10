@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import signal
-import sys
+import os
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
+from threading import Event
 from time import perf_counter
 
 import git
@@ -41,7 +41,12 @@ from git_branch_keeper.services.git import GitHubService, GitOperations
 from git_branch_keeper.services.git.github import resolve_github_token
 from git_branch_keeper.utils.logging import get_logger
 from git_branch_keeper.utils.patterns import is_protected_name
-from git_branch_keeper.utils.remotes import detect_remote_name, get_remote_url
+from git_branch_keeper.utils.remotes import (
+    detect_remote_name,
+    get_remote_url,
+    github_base_url_from_remote,
+    parse_github_repo,
+)
 from git_branch_keeper.utils.repo_format import ensure_supported_object_format
 from git_branch_keeper.utils.threading import get_optimal_worker_count
 
@@ -52,26 +57,6 @@ logger = get_logger(__name__)
 # GitHub-enabled branch processing under that so the unified progress loop does
 # not flood the pool with concurrent PR lookups.
 GITHUB_ENABLED_WORKER_CAP = 8
-
-# Module-level reference to the active BranchKeeper instance for signal handling
-_active_keeper: BranchKeeper | None = None
-
-
-def _signal_handler(signum, frame):
-    """Handle interrupt signals gracefully."""
-    if signum == signal.SIGINT:
-        print()  # New line after ^C
-        if _active_keeper and _active_keeper.git_service.in_git_operation:
-            console.print(
-                "\n[yellow]Interrupted! Waiting for current Git operation to complete...[/yellow]"
-            )
-        else:
-            console.print("\n[yellow]Interrupted! Cleaning up...[/yellow]")
-        sys.exit(1)
-
-
-# Set up signal handlers
-signal.signal(signal.SIGINT, _signal_handler)
 
 
 class BranchKeeper:
@@ -92,8 +77,8 @@ class BranchKeeper:
             self.config = Config.from_dict(config)
         else:
             self.config = config
-        self.verbose = config.get("verbose", False)
-        self.debug_mode = config.get("debug", False)
+        self.verbose = self.config.verbose
+        self.debug_mode = self.config.debug
 
         # Initialize repo first
         try:
@@ -105,22 +90,23 @@ class BranchKeeper:
         # Detect which remote to use (prefers "origin"; adapts to a single non-origin remote)
         self.remote_name = detect_remote_name(self.repo)
 
-        # Get configuration values
-        self.min_stale_days = config.get("stale_days", 30)
-        self.protected_branches = config.get("protected_branches", ["main", "master"])
-        self.ignore_patterns = config.get("ignore_patterns", [])
-        self.status_filter = config.get("status_filter", "all")
-        self.interactive = config.get("interactive", True)
-        self.dry_run = config.get("dry_run", True)
+        # Get validated configuration values from self.config
+        self.min_stale_days = self.config.stale_days
+        self.protected_branches = self.config.protected_branches
+        self.ignore_patterns = self.config.ignore_patterns
+        self.status_filter = self.config.status_filter
+        self.interactive = self.config.interactive
+        self.dry_run = self.config.dry_run
         # CLI --force means "don't prompt", never "discard uncommitted work": it runs
         # unattended over every candidate, and `undo` restores branches, not working
         # files. Only an explicit per-row TUI force-mark passes force_mode=True to
         # perform_deletion()/delete_branch().
-        self.force_mode = config.get("force", False)
-        self.delete_remote = config.get("delete_remote", False)
+        self.force_mode = self.config.force
+        self.delete_remote = self.config.delete_remote
         self.owned_remote_only = False
         self.owned_remote_tips: dict[str, str] = {}
-        self.main_branch = config.get("main_branch", "main")
+        self.main_branch = self.config.main_branch
+        self._cancel_event = Event()
 
         # Resolve optional GitHub auth before initializing services.
         # Check for GitHub integration (optional)
@@ -130,7 +116,7 @@ class BranchKeeper:
 
         remote_url = get_remote_url(self.repo, self.remote_name)
         if remote_url:
-            is_github_repo = "github.com" in remote_url
+            is_github_repo = parse_github_repo(remote_url) is not None
 
             if is_github_repo:
                 # Check if token exists in config/env or via authenticated gh CLI.
@@ -170,7 +156,7 @@ class BranchKeeper:
 
         # Initialize services
         self.github_service = GitHubService(self.repo_path, self.config)
-        self.git_service = GitOperations(self.repo_path, self.config)
+        self.git_service = GitOperations(self.repo_path, self.config, tui_mode=self.tui_mode)
 
         # Setup GitHub integration (only if available)
         if is_github_repo and has_github_token and remote_url:
@@ -178,7 +164,7 @@ class BranchKeeper:
                 logger.debug(f"Setting up GitHub API with remote: {remote_url}")
                 self.github_service.setup_github_api(remote_url)
                 logger.info("[GitHub] Integration enabled - PR detection active")
-            except (*GITHUB_ERRORS, IndexError) as e:
+            except (*GITHUB_ERRORS, IndexError, ValueError) as e:
                 # IndexError: malformed remote_url doesn't match the expected
                 # git@github.com:org/repo or https://github.com/org/repo shape.
                 logger.debug(f"Failed to setup GitHub API: {e}")
@@ -198,14 +184,11 @@ class BranchKeeper:
             self.repo_path,
             remote_name=self.remote_name,
             include_remote=self.config.get("include_remote_branches", True),
+            ref_resolver=self.git_service.ref_resolver,
         )
 
         # Initialize statistics
         self.stats = {"deleted": 0, "skipped_pr": 0, "skipped_protected": 0, "skipped_pattern": 0}
-
-        # Set as active keeper for signal handling
-        global _active_keeper
-        _active_keeper = self
 
     def _console_print(self, *args, **kwargs):
         """Print to console only when not in TUI mode.
@@ -243,6 +226,8 @@ class BranchKeeper:
     def _owned_merged_pr(self, name: str, sha: str, login: str | None, info: dict) -> bool:
         """Require same-repository PR ownership and an unchanged merged head."""
         author = info.get("author_login")
+        head_repo = info.get("head_repo")
+        expected_repo = self.github_service.github_repo
         return bool(
             login
             and isinstance(author, str)
@@ -253,7 +238,9 @@ class BranchKeeper:
             and info.get("head_sha") == sha
             and info.get("head_ref") == name
             and info.get("base_ref") == self.main_branch
-            and info.get("head_repo") == self.github_service.github_repo
+            and isinstance(head_repo, str)
+            and isinstance(expected_repo, str)
+            and head_repo.casefold() == expected_repo.casefold()
             and not is_protected_name(name, self.protected_branches)
             and name != self.main_branch
         )
@@ -349,6 +336,15 @@ class BranchKeeper:
                 cached_tip, cached_merge_detection = self._cached_deletion_evidence(branch_name)
                 expected_tip_sha = expected_tip_sha or cached_tip
                 merge_detection = merge_detection or cached_merge_detection
+
+            # Never delete protected branches or main_branch on any code path.
+            if branch_name == self.main_branch or is_protected_name(
+                branch_name, self.protected_branches
+            ):
+                error_msg = f"Cannot delete protected branch: {branch_name}"
+                self._console_print(f"[yellow]{escape(error_msg)}[/yellow]")
+                self.stats["skipped_protected"] += 1
+                return False, error_msg
 
             # Refresh location at the execution boundary. Merged remote-only refs
             # are valid cleanup targets, but take a separate path because their
@@ -658,20 +654,26 @@ class BranchKeeper:
             return True, None
         return False, result.message
 
-    def _create_worktree_entry(self, worktree_info, parent_branch: BranchDetails) -> BranchDetails:
+    def _create_worktree_entry(
+        self,
+        worktree_info,
+        parent_branch: BranchDetails,
+        status_details: dict | None = None,
+    ) -> BranchDetails:
         """Create a BranchDetails entry representing a worktree.
 
         Args:
             worktree_info: WorktreeInfo object with worktree data
             parent_branch: The BranchDetails of the branch this worktree is based on
+            status_details: Optional pre-computed worktree status dict to avoid re-running git status
 
         Returns:
             BranchDetails object representing the worktree
         """
-        # Check worktree file status (same as branches)
-        status_details = self.git_service.worktree_service.get_worktree_status_details(
-            worktree_info.path
-        )
+        if status_details is None:
+            status_details = self.git_service.worktree_service.get_worktree_status_details(
+                worktree_info.path
+            )
 
         # If status is unavailable, leave flags as None and surface the reason in notes.
         modified_files = status_details.get("modified") if status_details else None
@@ -699,15 +701,19 @@ class BranchKeeper:
             in_worktree=False,  # This IS the worktree, not "in" a worktree
             is_worktree=True,
             worktree_path=worktree_info.path,
+            worktree_is_orphaned=worktree_info.is_orphaned,
             merge_detection=parent_branch.merge_detection,
             tip_sha=parent_branch.tip_sha,
         )
 
-    def _insert_worktree_entries(self, branch_details: list) -> list:
+    def _insert_worktree_entries(
+        self, branch_details: list, worktree_status_cache: dict[str, dict] | None = None
+    ) -> list:
         """Insert worktree entries after their parent branches.
 
         Args:
             branch_details: List of BranchDetails objects
+            worktree_status_cache: Optional pre-computed status map keyed by worktree path
 
         Returns:
             New list with worktree entries inserted
@@ -723,11 +729,15 @@ class BranchKeeper:
         if not worktree_infos:
             return branch_details
 
+        worktrees_by_branch: dict[str, list] = {}
+        for wt in worktree_infos:
+            if wt.branch_name:
+                worktrees_by_branch.setdefault(wt.branch_name, []).append(wt)
+
         # Build new list with worktrees inserted
         result = []
         for branch in branch_details:
-            # Find worktrees for this branch
-            branch_worktrees = [wt for wt in worktree_infos if wt.branch_name == branch.name]
+            branch_worktrees = worktrees_by_branch.get(branch.name, [])
 
             # Check if any worktree is orphaned and update parent branch
             if any(wt.is_orphaned for wt in branch_worktrees):
@@ -737,7 +747,12 @@ class BranchKeeper:
 
             # Add worktree entries after this branch
             for wt in branch_worktrees:
-                worktree_entry = self._create_worktree_entry(wt, branch)
+                cached_status = (
+                    worktree_status_cache.get(wt.path) if worktree_status_cache else None
+                )
+                worktree_entry = self._create_worktree_entry(
+                    wt, branch, status_details=cached_status
+                )
                 result.append(worktree_entry)
 
         return result
@@ -1023,17 +1038,20 @@ class BranchKeeper:
         except (TypeError, AttributeError):
             return None
 
-    def _apply_dynamic_worktree_status(self, branch_rows: list) -> None:
+    def _apply_dynamic_worktree_status(self, branch_rows: list) -> dict[str, dict]:
         """Refresh dynamic worktree flags for local branch rows.
 
         Worktree membership and file changes are not trusted from cache; both
         can change independently of the commit used to cache merge evidence.
+        Returns a map of worktree_path -> status_details so worktree rows can
+        reuse the same `git status` result without re-probing.
         """
         worktree_infos = self.git_service.worktree_service.get_other_worktrees(refresh=True)
         worktree_by_branch = {wt.branch_name: wt for wt in worktree_infos if wt.branch_name}
         worktree_branches = set(worktree_by_branch)
         logger.debug(f"Worktree branches detected: {worktree_branches}")
 
+        worktree_status_cache: dict[str, dict] = {}
         current_branch = self._current_branch_name()
         for branch in branch_rows:
             is_current = branch.name == current_branch if current_branch else False
@@ -1044,18 +1062,29 @@ class BranchKeeper:
             branch.worktree_is_orphaned = (
                 worktree_by_branch[branch.name].is_orphaned if branch.in_worktree else False
             )
-            if is_current or branch.in_worktree:
+            if is_current:
                 details = self.git_service.get_branch_status_details(branch.name)
                 # Failed probes stay unknown, never inherit a cached clean result.
                 branch.modified_files = details.get("modified")
                 branch.untracked_files = details.get("untracked")
                 branch.staged_files = details.get("staged")
+            elif branch.in_worktree and branch.worktree_path:
+                wt_details = worktree_status_cache.get(branch.worktree_path)
+                if wt_details is None:
+                    wt_details = self.git_service.worktree_service.get_worktree_status_details(
+                        branch.worktree_path
+                    )
+                    worktree_status_cache[branch.worktree_path] = wt_details
+                branch.modified_files = wt_details.get("modified")
+                branch.untracked_files = wt_details.get("untracked")
+                branch.staged_files = wt_details.get("staged")
             else:
                 # Uncommitted files belong to a checkout, not a branch ref.
                 branch.modified_files = False
                 branch.untracked_files = False
                 branch.staged_files = False
             logger.debug(f"Setting in_worktree={branch.in_worktree} for {branch.name}")
+        return worktree_status_cache
 
     def _finalize_branch_analysis(
         self,
@@ -1068,7 +1097,21 @@ class BranchKeeper:
         save_cache: bool,
     ) -> BranchAnalysisResult:
         """Finalize shared branch analysis rows and metadata."""
-        self._apply_dynamic_worktree_status(branch_rows)
+        if self._is_cancelled():
+            return BranchAnalysisResult(
+                branches=[],
+                local_branch_names=list(local_branch_names),
+                branches_to_process=list(branches_to_process),
+                deletable_branches=[],
+                removable_worktrees=[],
+                current_branch=None,
+                github_base_url=None,
+                cached_count=cached_count,
+                refreshed_count=refreshed_count,
+                is_complete=False,
+            )
+
+        worktree_status_cache = self._apply_dynamic_worktree_status(branch_rows)
         branch_rows = self.sort_branches(branch_rows)
 
         if save_cache:
@@ -1076,7 +1119,9 @@ class BranchKeeper:
             # are re-derived from Git worktree metadata each analysis run.
             self.cache_service.save_cache(branch_rows, self.main_branch)
 
-        display_rows = self._insert_worktree_entries(branch_rows)
+        display_rows = self._insert_worktree_entries(
+            branch_rows, worktree_status_cache=worktree_status_cache
+        )
 
         removable_worktrees = self.get_removable_worktrees(display_rows)
         deletable_branches = self.get_deletable_branches(display_rows)
@@ -1160,7 +1205,10 @@ class BranchKeeper:
         return [b for b in branches if not self.branch_status_service.should_ignore_branch(b)]
 
     def sort_branches(self, branch_details: list) -> list:
-        """Sort branches according to configuration with protected branches always first."""
+        """Sort branches according to configuration with protected branches always first.
+
+        Worktree rows always stay immediately after their parent branch row.
+        """
         sort_by = self.config.get("sort_by", "age")
         sort_order = self.config.get("sort_order", "asc")
         reverse = sort_order == "desc"
@@ -1172,61 +1220,69 @@ class BranchKeeper:
             except (ValueError, AttributeError):
                 return 0  # Invalid dates sort to beginning
 
-        if sort_by == "name":
-            # Sort: protected first, then alphabetically by branch name
-            branch_details.sort(
-                key=lambda b: (
-                    0 if is_protected_name(b.name, self.protected_branches) else 1,
-                    b.name.lower() if not reverse else chr(255) + b.name.lower(),
-                ),
-                reverse=reverse if reverse else False,
-            )
-        elif sort_by == "age":
-            # Sort: protected first, then by age, then newest first within same age
-            branch_details.sort(
-                key=lambda b: (
-                    0 if is_protected_name(b.name, self.protected_branches) else 1,
-                    b.age_days if not reverse else -b.age_days,
-                    -date_to_int(b.last_commit_date),  # Negative for newest-first
-                    # Dates are day-granular and rows arrive from concurrent
-                    # workers, so ties need a stable key or order varies per run.
-                    b.name.lower(),
-                    b.is_worktree,
-                )
-            )
-        elif sort_by == "date":
-            # Sort: protected first, then by date, then alphabetically within same date
-            branch_details.sort(
-                key=lambda b: (
-                    0 if is_protected_name(b.name, self.protected_branches) else 1,
-                    b.last_commit_date if not reverse else chr(255) + b.last_commit_date,
-                    b.name.lower(),
-                ),
-                reverse=reverse if reverse else False,
-            )
-        elif sort_by == "status":
-            # Sort: protected first, then by status, then by age, then newest first
-            status_order = {
-                BranchStatus.ACTIVE: 0,
-                BranchStatus.UNSTARTED: 1,
-                BranchStatus.STALE: 2,
-                BranchStatus.MERGED: 3,
-            }
-            branch_details.sort(
-                key=lambda b: (
-                    0 if is_protected_name(b.name, self.protected_branches) else 1,
-                    (
-                        status_order.get(b.status, 99)
-                        if not reverse
-                        else -status_order.get(b.status, 99)
-                    ),
-                    b.age_days if not reverse else -b.age_days,
-                    -date_to_int(b.last_commit_date),
-                    b.name.lower(),
-                    b.is_worktree,
-                )
-            )
+        status_order = {
+            BranchStatus.ACTIVE: 0,
+            BranchStatus.UNSTARTED: 1,
+            BranchStatus.STALE: 2,
+            BranchStatus.MERGED: 3,
+        }
 
+        def _sort_group(items: list) -> list:
+            if sort_by == "name":
+                items.sort(key=lambda b: (b.name.lower(), b.is_worktree))
+                if reverse:
+                    by_name: dict[str, list] = {}
+                    for b in items:
+                        by_name.setdefault(b.name.lower(), []).append(b)
+                    return [row for key in sorted(by_name, reverse=True) for row in by_name[key]]
+                return items
+            if sort_by == "age":
+                items.sort(
+                    key=lambda b: (
+                        b.age_days if not reverse else -b.age_days,
+                        -date_to_int(b.last_commit_date),
+                        b.name.lower(),
+                        b.is_worktree,
+                    )
+                )
+                return items
+            if sort_by == "date":
+                items.sort(
+                    key=lambda b: (
+                        (
+                            date_to_int(b.last_commit_date)
+                            if not reverse
+                            else -date_to_int(b.last_commit_date)
+                        ),
+                        b.name.lower(),
+                        b.is_worktree,
+                    )
+                )
+                return items
+            if sort_by == "status":
+                items.sort(
+                    key=lambda b: (
+                        (
+                            status_order.get(b.status, 99)
+                            if not reverse
+                            else -status_order.get(b.status, 99)
+                        ),
+                        b.age_days if not reverse else -b.age_days,
+                        -date_to_int(b.last_commit_date),
+                        b.name.lower(),
+                        b.is_worktree,
+                    )
+                )
+                return items
+            return items
+
+        protected = [
+            b for b in branch_details if is_protected_name(b.name, self.protected_branches)
+        ]
+        regular = [
+            b for b in branch_details if not is_protected_name(b.name, self.protected_branches)
+        ]
+        branch_details[:] = _sort_group(protected) + _sort_group(regular)
         return branch_details
 
     def _collect_branch_details(
@@ -1271,6 +1327,29 @@ class BranchKeeper:
             current_branch = None
             logger.debug("No current branch (detached HEAD?), skipping current status check")
 
+        # Batch-prefetch GitHub PR data once when analyzing multiple branches so a
+        # 400-branch repo does not issue 400 serialized per-branch REST requests.
+        prefetched_pr_data: dict[str, dict] | None = None
+        if len(branches) >= 4 and (
+            self.github_service.is_enabled() or self.github_service.setup_failed
+        ):
+            self._emit_analysis_progress(
+                progress_callback,
+                "Fetching PRs",
+                0,
+                len(branches),
+                "Fetching pull request metadata",
+            )
+            prefetched_pr_data = (
+                self.github_service.prefetch_pr_data(
+                    branches, cancel_event=getattr(self, "_cancel_event", None)
+                )
+                or None
+            )
+
+        if self._is_cancelled():
+            return []
+
         # Verbose mode: show simple output. PR metadata is fetched inside each
         # branch work item so there is one processing path/progress state.
         if self.verbose or self.debug_mode:
@@ -1285,13 +1364,16 @@ class BranchKeeper:
 
             # Process branches sequentially in verbose mode for readable logs
             for completed, branch_name in enumerate(branches, start=1):
+                if self._is_cancelled():
+                    break
                 details = self._process_single_branch(
                     branch_name,
                     status_filter,
-                    None,
+                    prefetched_pr_data,
                     None,
                     current_branch,
                     current_branch_status,
+                    skip_status_probe=True,
                 )
                 if details:
                     branch_details.append(details)
@@ -1336,7 +1418,7 @@ class BranchKeeper:
                     branch_details = self._process_branches_sequential(
                         branches,
                         status_filter,
-                        None,
+                        prefetched_pr_data,
                         progress if show_progress else None,
                         task,
                         current_branch,
@@ -1348,16 +1430,13 @@ class BranchKeeper:
                     branch_details = self._process_branches_parallel(
                         branches,
                         status_filter,
-                        None,
+                        prefetched_pr_data,
                         progress if show_progress else None,
                         task,
                         current_branch,
                         current_branch_status,
                         progress_callback,
                     )
-
-        # Sort branches according to configuration
-        branch_details = self.sort_branches(branch_details)
 
         return branch_details
 
@@ -1375,6 +1454,8 @@ class BranchKeeper:
         """Process branches sequentially."""
         branch_details = []
         for completed, branch_name in enumerate(branches, start=1):
+            if self._is_cancelled():
+                break
             details = self._process_single_branch(
                 branch_name,
                 status_filter,
@@ -1382,6 +1463,7 @@ class BranchKeeper:
                 None,
                 current_branch_name,
                 current_branch_status,
+                skip_status_probe=True,
             )
             if details:
                 branch_details.append(details)
@@ -1433,6 +1515,7 @@ class BranchKeeper:
         # can cancel queued work instead of waiting for every pending future.
         executor = ThreadPoolExecutor(max_workers=max_workers)
         future_to_branch: dict[Future[BranchDetails | None], str] = {}
+        interrupted = False
         try:
             future_to_branch = {
                 executor.submit(
@@ -1443,17 +1526,30 @@ class BranchKeeper:
                     None,
                     current_branch_name,
                     current_branch_status,
+                    skip_status_probe=True,
                 ): branch
                 for branch in branches
             }
 
-            # Report activity while whole-branch jobs are still running. Waiting
-            # only for completions leaves the UI frozen at 0/N during slow API calls.
+            # Report activity while whole-branch jobs are still running. Throttle UI
+            # callbacks and compute running/queued in O(1) so 400+ branches don't
+            # stall the TUI event loop.
             completed = 0
             started = perf_counter()
+            last_emit = 0.0
             pending = set(future_to_branch)
             while pending:
-                done, pending = wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
+                if self._is_cancelled():
+                    interrupted = True
+                    for future in future_to_branch:
+                        future.cancel()
+                    break
+                done, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                if self._is_cancelled():
+                    interrupted = True
+                    for future in future_to_branch:
+                        future.cancel()
+                    break
                 for future in done:
                     branch_name = future_to_branch[future]
                     try:
@@ -1471,40 +1567,33 @@ class BranchKeeper:
                         if progress:  # Only update if progress bar exists
                             progress.update(task, advance=1)
                         completed += 1
-                running = sum(future.running() for future in pending)
-                queued = sum(not future.running() and not future.done() for future in pending)
-                elapsed = int(perf_counter() - started)
-                self._emit_analysis_progress(
-                    progress_callback,
-                    "Processing branches",
-                    completed,
-                    len(branches),
-                    f"Branches · {running} running · {queued} queued · {elapsed}s elapsed",
-                )
+                now = perf_counter()
+                if not pending or (now - last_emit) >= 0.15:
+                    last_emit = now
+                    running = min(len(pending), max_workers)
+                    queued = max(0, len(pending) - running)
+                    elapsed = int(now - started)
+                    self._emit_analysis_progress(
+                        progress_callback,
+                        "Processing branches",
+                        completed,
+                        len(branches),
+                        f"Branches · {running} running · {queued} queued · {elapsed}s elapsed",
+                    )
         except (KeyboardInterrupt, SystemExit):
+            interrupted = True
             for future in future_to_branch:
                 future.cancel()
-            executor.shutdown(wait=False, cancel_futures=True)
             raise
-        else:
-            executor.shutdown(wait=True)
+        finally:
+            executor.shutdown(wait=not interrupted, cancel_futures=interrupted)
 
         return branch_details
 
     def _get_github_base_url(self) -> str | None:
-        """Extract GitHub base URL from remote URL."""
-        try:
-            remote_url = get_remote_url(self.repo, self.remote_name)
-            if not remote_url or "github.com" not in remote_url:
-                return None
-
-            if remote_url.startswith("git@"):
-                org_repo = remote_url.split(":")[1].replace(".git", "")
-                return f"https://github.com/{org_repo}"
-            else:
-                return remote_url.replace(".git", "")
-        except IndexError:
-            return None
+        """Extract clean GitHub base URL (without credentials) from remote URL."""
+        remote_url = get_remote_url(self.repo, self.remote_name)
+        return github_base_url_from_remote(remote_url)
 
     def _display_and_cleanup(self, analysis: BranchAnalysisResult, cleanup_enabled: bool) -> bool:
         """Display branch analysis and optionally perform cleanup; False if anything failed."""
@@ -1613,7 +1702,7 @@ class BranchKeeper:
         An orphaned worktree has no directory left to lose. `None` (status unknown)
         counts as dirty: removal is only planned when it is known to be safe.
         """
-        if branch.notes and "[ORPHANED]" in branch.notes:
+        if branch.worktree_is_orphaned or (branch.notes and branch.notes.startswith("[ORPHANED] ")):
             return False
         flags = (branch.modified_files, branch.untracked_files, branch.staged_files)
         return any(flag is not False for flag in flags)
@@ -1746,6 +1835,18 @@ class BranchKeeper:
                     update_progress("Would remove worktree")
                     continue
 
+                if wt.name == self.main_branch or is_protected_name(
+                    wt.name, self.protected_branches
+                ):
+                    failed_worktrees.append(
+                        (
+                            wt.worktree_path,
+                            f"Cannot remove worktree for protected branch: {wt.name}",
+                        )
+                    )
+                    update_progress("Protected branch blocked worktree removal")
+                    continue
+
                 try:
                     if self.github_service.has_open_pr(wt.name):
                         raise GitHubAPIError("verify open pull requests", "Has open pull request")
@@ -1754,8 +1855,13 @@ class BranchKeeper:
                     update_progress("PR protection blocked worktree removal")
                     continue
 
-                is_orphaned = wt.notes and "[ORPHANED]" in wt.notes
-                force = is_orphaned or force_mode
+                # Only elevate to force=True for orphaned worktrees when the directory is
+                # actually absent on disk right now. Never trust cached notes substrings:
+                # a path may contain "[ORPHANED]" or have been recreated since analysis.
+                is_missing_on_disk = bool(wt.worktree_path) and not os.path.lexists(
+                    wt.worktree_path
+                )
+                force = is_missing_on_disk or force_mode
 
                 success, error_message = self.git_service.worktree_service.remove_worktree(
                     wt.worktree_path, force=force
@@ -1941,15 +2047,6 @@ class BranchKeeper:
             ) from None
         return response.lower() == "y"
 
-    def _confirm_deletion(self, branches_to_delete: list) -> bool:
-        """Show branches to delete and ask for confirmation."""
-        self._console_print("\nThe following branches will be deleted:")
-        self._console_print(
-            format_deletion_confirmation_items(branches_to_delete, self.delete_remote)
-        )
-
-        return self._ask_yes_no("\nProceed with deletion? [y/N] ")
-
     def _confirm_deletion_with_worktrees(
         self, branches_to_delete: list, worktrees_to_remove: list
     ) -> bool:
@@ -2051,7 +2148,10 @@ class BranchKeeper:
             # open PR, then merged, then closed, and retains its number in pr_info.
             # Protected target branches deliberately keep showing an aggregate open
             # count instead of implying that one source PR represents the target.
-            if branch == self.main_branch:
+            is_protected = branch == self.main_branch or is_protected_name(
+                branch, self.protected_branches
+            )
+            if is_protected:
                 if pr_info["count"] > 0:
                     pr_status = f"target:{pr_info['count']}"
             else:
@@ -2065,13 +2165,13 @@ class BranchKeeper:
                 # Compatibility fallback for incomplete provider data. Real GitHub
                 # PRs have a number, but retaining a non-empty display still signals
                 # an open PR if a mock/provider omits it.
-                if branch != self.main_branch and pr_status is None:
+                if not is_protected and pr_status is None:
                     pr_status = str(pr_info["count"])
 
             # If branch was merged via PR
             elif pr_info["merged"]:
-                # Don't mark main branch as merged - PRs are merged INTO main
-                if branch != self.main_branch:
+                # Don't mark main or protected branches as merged - PRs are merged INTO them
+                if not is_protected:
                     number = pr_info.get("number")
                     pr_label = f"PR #{number}" if number else "merged PR"
                     base_ref = pr_info.get("base_ref")
@@ -2138,27 +2238,27 @@ class BranchKeeper:
             scan_limit = merge_detection.get("scan_limit") or "configured limit"
             append_note(f"squash scan truncated at {scan_limit} commits")
 
-        # Step 2: Get sync status
-        sync_status = self.git_service.get_branch_sync_status(branch, self.main_branch)
-
-        # Step 3: Ensure sync_status reflects how merge was detected
+        # Step 2 & 3: Derive sync_status without re-running merge/unstarted checks
+        # that Step 1 already performed.
         if status == BranchStatus.MERGED:
-            # Determine merge method from PR data. A merged PR is authoritative only
-            # when the local branch still points at the PR head that GitHub merged.
+            pr_info = pr_data.get(branch) if pr_data else None
             if (
-                pr_data
-                and branch in pr_data
-                and pr_data[branch].get("merged")
-                and pr_data[branch].get("head_matches_local", True) is not False
+                pr_info
+                and pr_info.get("count", 0) == 0
+                and not pr_info.get("error")
+                and pr_info.get("merged") is True
+                and pr_info.get("head_matches_local") is not False
+                and (pr_info.get("base_ref") is None or pr_info.get("base_ref") == self.main_branch)
             ):
                 sync_status = SyncStatus.MERGED_PR.value
             else:
                 sync_status = SyncStatus.MERGED_GIT.value
         elif status == BranchStatus.UNSTARTED:
-            # Keep the two columns telling the same story. get_branch_sync_status()
-            # already returns this, but it has earlier exits (protected branches) that
-            # would otherwise leave a merge-flavoured label on an unstarted row.
             sync_status = SyncStatus.NO_COMMITS.value
+        else:
+            sync_status = self.git_service.get_branch_sync_status(
+                branch, self.main_branch, skip_merge_check=True
+            )
 
         return status, sync_status, pr_status, notes
 
@@ -2170,21 +2270,28 @@ class BranchKeeper:
         progress=None,
         current_branch_name: str | None = None,
         current_branch_status: dict | None = None,
+        *,
+        skip_status_probe: bool = False,
     ) -> BranchDetails | None:
         """Process a single branch and return its details if it matches the filter.
 
         Args:
             branch: Branch name to process
             status_filter: Filter to apply (all/merged/stale)
-            pr_data: Pull request data
+            pr_data: Pull request data (may be partial from batch prefetch)
             progress: Optional progress tracker
             current_branch_name: Name of the currently checked out branch
             current_branch_status: Pre-captured file status for current branch (before stashing)
+            skip_status_probe: When True (batch analysis), defer working-tree status to
+                ``_apply_dynamic_worktree_status`` instead of probing every branch twice.
         """
-        # Fetch PR metadata as part of this branch's work item so the single
-        # processing progress bar covers both network and local Git analysis.
-        branch_pr_data = pr_data
-        if branch_pr_data is None:
+        if self._is_cancelled():
+            return None
+
+        # Use prefetched PR metadata when available; fall back per-branch only if missing.
+        if pr_data is not None and branch in pr_data:
+            branch_pr_data: dict[str, dict] | None = {branch: pr_data[branch]}
+        else:
             branch_pr_data = self.github_service.get_pr_data_for_branch(branch)
 
         # Use consolidated method to determine status
@@ -2201,75 +2308,64 @@ class BranchKeeper:
             return None
 
         # Check for local changes (uncommitted work) - store detailed breakdown
-        modified_files = None
-        untracked_files = None
-        staged_files = None
+        modified_files: bool | None = False
+        untracked_files: bool | None = False
+        staged_files: bool | None = False
         in_worktree = False
         worktree_path_for_details = None  # Store worktree path for BranchDetails
         status_error = None
-        try:
-            # Use pre-captured status for current branch (captured before stashing)
-            # to avoid stash hiding the uncommitted changes
-            if branch == current_branch_name and current_branch_status is not None:
-                logger.debug(f"Using pre-captured status for current branch {branch}")
-                status_details = current_branch_status
-            else:
-                status_details = self.git_service.get_branch_status_details(branch)
-            if status_details.get("in_worktree"):
-                in_worktree = True
-                worktree_path = status_details.get("worktree_path")
-                worktree_path_for_details = worktree_path  # Save for BranchDetails
-                logger.debug(f"[CORE] Branch {branch} in_worktree set to TRUE at {worktree_path}")
-
-                # If we have the worktree path, check the status of the worktree
-                if worktree_path:
-                    worktree_status = self.git_service.worktree_service.get_worktree_status_details(
-                        worktree_path
+        if not skip_status_probe:
+            try:
+                # Use pre-captured status for current branch (captured before stashing)
+                # to avoid stash hiding the uncommitted changes
+                if branch == current_branch_name and current_branch_status is not None:
+                    logger.debug(f"Using pre-captured status for current branch {branch}")
+                    status_details = current_branch_status
+                else:
+                    status_details = self.git_service.get_branch_status_details(branch)
+                if status_details.get("in_worktree"):
+                    in_worktree = True
+                    worktree_path = status_details.get("worktree_path")
+                    worktree_path_for_details = worktree_path
+                    logger.debug(
+                        f"[CORE] Branch {branch} in_worktree set to TRUE at {worktree_path}"
                     )
-                    if worktree_status:
-                        modified_files = worktree_status.get("modified", False)
-                        untracked_files = worktree_status.get("untracked", False)
-                        staged_files = worktree_status.get("staged", False)
-                        logger.debug(
-                            f"[CORE] Got worktree status for {branch}: M={modified_files} U={untracked_files} S={staged_files}"
-                        )
-                    else:
-                        # Empty dict means orphaned or error - set to None to show as unknown
+                    if status_details.get("error"):
+                        status_error = status_details.get("error")
                         modified_files = None
                         untracked_files = None
                         staged_files = None
-                        logger.debug(
-                            f"[CORE] Worktree appears orphaned or error checking status for {branch}"
-                        )
-            elif status_details.get("error"):
-                # Capture error information
-                status_error = status_details.get("error")
-                logger.warning(f"[CORE] Status check error for {branch}: {status_error}")
-                # Leave as None to indicate status couldn't be determined
+                    elif all(k in status_details for k in ("modified", "untracked", "staged")):
+                        modified_files = status_details["modified"]
+                        untracked_files = status_details["untracked"]
+                        staged_files = status_details["staged"]
+                    else:
+                        modified_files = None
+                        untracked_files = None
+                        staged_files = None
+                elif status_details.get("error"):
+                    status_error = status_details.get("error")
+                    logger.warning(f"[CORE] Status check error for {branch}: {status_error}")
+                    modified_files = None
+                    untracked_files = None
+                    staged_files = None
+                elif all(key in status_details for key in ("modified", "untracked", "staged")):
+                    modified_files = status_details["modified"]
+                    untracked_files = status_details["untracked"]
+                    staged_files = status_details["staged"]
+                else:
+                    status_error = "Status check returned incomplete data"
+                    logger.debug(f"[CORE] Incomplete status data for {branch}: {status_details}")
+                    modified_files = None
+                    untracked_files = None
+                    staged_files = None
+            except Exception as e:  # noqa: BLE001 - one branch's status must not abort the run
+                error_msg = str(e)
+                logger.warning(f"Could not check branch status for {branch}: {error_msg}")
+                status_error = f"Unexpected error: {error_msg}"
                 modified_files = None
                 untracked_files = None
                 staged_files = None
-            elif all(key in status_details for key in ("modified", "untracked", "staged")):
-                modified_files = status_details["modified"]
-                untracked_files = status_details["untracked"]
-                staged_files = status_details["staged"]
-            else:
-                status_error = "Status check returned incomplete data"
-                logger.debug(f"[CORE] Incomplete status data for {branch}: {status_details}")
-                modified_files = None
-                untracked_files = None
-                staged_files = None
-        except Exception as e:  # noqa: BLE001 - one branch's status must not abort the run
-            # Deliberately broad: wraps several git service calls; an unexpected
-            # failure should surface as "status couldn't be determined" for this
-            # branch rather than crashing the whole analysis.
-            error_msg = str(e)
-            logger.warning(f"Could not check branch status for {branch}: {error_msg}")
-            status_error = f"Unexpected error: {error_msg}"
-            # Leave as None to indicate status couldn't be determined
-            modified_files = None
-            untracked_files = None
-            staged_files = None
 
         # Append status error to notes if it exists
         final_notes = notes
@@ -2311,12 +2407,26 @@ class BranchKeeper:
         """Clean up branches."""
         return self.process_branches(cleanup_enabled=True)
 
+    def _is_cancelled(self) -> bool:
+        """Return True when cancellation has been requested."""
+        cancel_event = getattr(self, "_cancel_event", None)
+        return bool(cancel_event is not None and cancel_event.is_set())
+
+    def cancel(self) -> None:
+        """Signal any in-flight branch analysis or PR prefetch to stop immediately."""
+        cancel_event = getattr(self, "_cancel_event", None)
+        if cancel_event is not None:
+            cancel_event.set()
+
     def close(self) -> None:
         """Clean up resources and close connections."""
         logger.debug("Closing BranchKeeper resources")
+        self.cancel()
         try:
-            # Close GitHub API connection
+            # Close GitHub API connection and GitPython repo handles
             if self.github_service:
                 self.github_service.close()
+            if getattr(self, "repo", None) is not None:
+                self.repo.close()
         except Exception as e:  # noqa: BLE001 - cleanup must never raise
             logger.debug(f"Error during cleanup: {e}")
