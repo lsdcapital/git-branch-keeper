@@ -786,9 +786,11 @@ class BranchKeeperApp(App):
             if not branch.is_worktree and not branch.has_local and not self.keeper.delete_remote:
                 return (
                     False,
-                    "Force-marking remote branches requires starting with --remote"
-                    if is_force
-                    else "Only merged remote branches can be marked",
+                    (
+                        "Force-marking remote branches requires starting with --remote"
+                        if is_force
+                        else "Only merged remote branches can be marked"
+                    ),
                 )
 
             if (
