@@ -680,7 +680,7 @@ class BranchKeeperApp(App):
                     allow_remote_deletion=self._remote_deletion_allowed(branch),
                     remote_deletion_enabled=self.keeper.delete_remote
                     and self.branch_view != "local",
-                    remote_opt_in_hint="press d for remote cleanup",
+                    remote_opt_in_hint="space or d for remote cleanup",
                 )
             ),
             last_commit,
@@ -786,7 +786,9 @@ class BranchKeeperApp(App):
             if not branch.is_worktree and not branch.has_local and not self.keeper.delete_remote:
                 return (
                     False,
-                    "Use 'd' to select your verified merged remote branches",
+                    "Force-marking remote branches requires starting with --remote"
+                    if is_force
+                    else "Only merged remote branches can be marked",
                 )
 
             if (
@@ -1078,8 +1080,15 @@ class BranchKeeperApp(App):
         # Since we sort branches, we need to get the actual branch
         branch = self.branches[row_index]
 
+        is_marked = branch.name in self.marked_branches or branch.name in self.force_marked_branches
+        if not is_marked and self._needs_remote_ownership_check(branch):
+            # Marking this row is the opt-in for its remote ref, but only for a PR the
+            # authenticated user owns - the same rule `d` applies in bulk.
+            self.verify_and_mark_owned_remote(branch, row_index)
+            return
+
         # Toggle mark (with hierarchy - marks parent + worktrees together)
-        if branch.name in self.marked_branches or branch.name in self.force_marked_branches:
+        if is_marked:
             # Unmark from both sets
             self._unmark_with_hierarchy(branch.name)
         else:
@@ -1106,6 +1115,79 @@ class BranchKeeperApp(App):
         if saved_row is not None and saved_row < len(self.branches):
             new_row = min(saved_row + 1, len(self.branches) - 1)
             table.cursor_coordinate = Coordinate(new_row, 0)
+
+    def _needs_remote_ownership_check(self, branch: BranchDetails) -> bool:
+        """Whether Space must verify ownership before marking this remote-only row.
+
+        True for a merged remote-only row that the current scope does not cover yet:
+        remote deletion is off, or the owned scope does not include this branch. The
+        broad `--remote` scope already covers merged rows. Everything else falls
+        through to the normal validation and its messages.
+        """
+        return (
+            not branch.is_worktree
+            and not branch.has_local
+            and branch.has_remote
+            and branch.status == BranchStatus.MERGED
+            and branch.tip_sha is not None
+            and not BranchValidationService.is_protected(
+                branch.name, self.keeper.protected_branches
+            )
+            and not self._remote_deletion_allowed(branch)
+        )
+
+    @work(exclusive=True, thread=False)
+    async def verify_and_mark_owned_remote(self, branch: BranchDetails, row_index: int) -> None:
+        """Verify one remote-only branch is the user's merged PR, then mark it.
+
+        Adds the branch to the owned remote scope (entering it if remote deletion
+        was off) without touching other rows; Enter remains the deletion checkpoint.
+        """
+        self._set_refreshing(True)
+        self._set_analysis_progress(
+            BranchAnalysisProgress(phase=f"Checking your PR for {branch.name}")
+        )
+        try:
+            verified = await asyncio.to_thread(self.keeper.prepare_owned_remote_cleanup, [branch])
+        except Exception as error:
+            logger.exception("Could not verify remote branch ownership")
+            self._set_status_message(str(error), severity="warning")
+            return
+        finally:
+            self._set_refreshing(False)
+
+        if branch.name not in verified:
+            self._set_status_message(
+                "Not an unchanged merged PR of yours; remote kept "
+                "(start with --remote to clean up others' branches)",
+                severity="warning",
+            )
+            return
+
+        entering_scope = not self.keeper.delete_remote
+        if entering_scope:
+            self.keeper.owned_remote_tips = {}
+        self.keeper.owned_remote_tips[branch.name] = verified[branch.name]
+        self.keeper.owned_remote_only = True
+        self.keeper.delete_remote = True
+
+        success, mark_error = self._mark_with_hierarchy(branch.name, self.marked_branches)
+        if not success:
+            if entering_scope:
+                self.keeper.delete_remote = False
+                self.keeper.owned_remote_only = False
+                self.keeper.owned_remote_tips = {}
+            self._set_status_message(mark_error or "Could not mark branch", severity="warning")
+            self._update_status()
+            return
+        self.force_marked_branches.discard(branch.name)
+
+        # Entering the scope changes every remote row's cleanup reason.
+        self._refresh_branch_rows(None if entering_scope else {branch.name})
+        self._update_status()
+        table = self.query_one(DataTable)
+        if table.cursor_row == row_index and row_index < len(self.branches) - 1:
+            table.cursor_coordinate = Coordinate(row_index + 1, 0)
 
     def _plan_deletable(self, force_mode: bool = False) -> list[BranchDetails]:
         """The branches "mark all" would mark, via the keeper's shared planning.

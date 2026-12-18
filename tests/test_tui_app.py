@@ -930,7 +930,7 @@ async def test_default_view_is_local_and_retains_hidden_remote_rows(git_repo):
         assert app.marked_branches == set()
         assert app.keeper.delete_remote is False
         assert app.query_one(DataTable).get_cell(remote.name, "cleanup").plain == (
-            "press d for remote cleanup"
+            "space or d for remote cleanup"
         )
 
 
@@ -1117,7 +1117,7 @@ async def test_remote_status_explains_history_and_scope(make_app):
     async with app.run_test() as pilot:
         table = app.query_one(DataTable)
         assert table.get_cell(merged.name, "status").plain == "merged"
-        assert table.get_cell(merged.name, "cleanup").plain == "press d for remote cleanup"
+        assert table.get_cell(merged.name, "cleanup").plain == "space or d for remote cleanup"
         assert table.get_cell(stale.name, "status").plain == "stale"
         assert table.get_cell(stale.name, "cleanup").plain == "merge not confirmed"
         assert table.get_cell(ambiguous.name, "status").plain == "already in main"
@@ -1278,3 +1278,80 @@ async def test_dry_run_deletion_keeps_rows_and_says_nothing_changed(make_app):
         status = _status_text(app)
         assert "Dry run: would remove 0 worktrees and delete 1 branches" in status
         assert "undo" not in status
+
+
+async def test_space_on_merged_remote_only_row_verifies_ownership_and_marks(make_app, monkeypatch):
+    """Space marks a remote-only branch like a local one, gated on PR ownership."""
+    mine = _branch("feature/mine", has_local=False, has_remote=True)
+    mine.tip_sha = "abc123"
+    other = _branch("feature/other", has_local=False, has_remote=True)
+    other.tip_sha = "def456"
+    app = make_app([mine, other], view="remote")
+    checked = []
+
+    def prepare(rows, **kwargs):
+        checked.append([row.name for row in rows])
+        return {mine.name: mine.tip_sha} if rows[0].name == mine.name else {}
+
+    monkeypatch.setattr(app.keeper, "prepare_owned_remote_cleanup", prepare)
+    async with app.run_test() as pilot:
+        table = app.query_one(DataTable)
+        table.cursor_coordinate = Coordinate(app.branches.index(mine), 0)
+        await pilot.press("space")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert checked == [[mine.name]]
+        assert app.marked_branches == {mine.name}
+        assert app.keeper.delete_remote is True
+        assert app.keeper.owned_remote_only is True
+        assert app.keeper.owned_remote_tips == {mine.name: mine.tip_sha}
+        assert "LOCAL + MY MERGED REMOTES" in _status_text(app)
+
+        # Within the owned scope, Space on another row checks that row alone and
+        # keeps the existing selection when it is not the user's.
+        table.cursor_coordinate = Coordinate(app.branches.index(other), 0)
+        await pilot.press("space")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert checked[-1] == [other.name]
+        assert app.marked_branches == {mine.name}
+        assert app.keeper.owned_remote_tips == {mine.name: mine.tip_sha}
+        assert "Not an unchanged merged PR of yours" in _status_text(app)
+
+        # Space again on a marked row unmarks without another check.
+        table.cursor_coordinate = Coordinate(app.branches.index(mine), 0)
+        await pilot.press("space")
+        await pilot.pause()
+        assert app.marked_branches == set()
+        assert len(checked) == 2
+
+
+async def test_space_on_unverified_remote_only_row_keeps_scope_off(make_app, monkeypatch):
+    remote = _branch("feature/theirs", has_local=False, has_remote=True)
+    remote.tip_sha = "abc123"
+    app = make_app([remote], view="remote")
+    monkeypatch.setattr(app.keeper, "prepare_owned_remote_cleanup", lambda rows, **kwargs: {})
+    async with app.run_test() as pilot:
+        await pilot.press("space")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert app.marked_branches == set()
+        assert app.keeper.delete_remote is False
+        assert app.keeper.owned_remote_tips == {}
+        assert "remote kept" in _status_text(app)
+
+
+async def test_space_on_stale_remote_only_row_skips_ownership_check(make_app, monkeypatch):
+    stale = _branch("feature/stale", BranchStatus.STALE, has_local=False, has_remote=True)
+    stale.tip_sha = "abc123"
+    app = make_app([stale], view="remote")
+
+    def prepare(rows, **kwargs):
+        raise AssertionError("only merged rows are verified")
+
+    monkeypatch.setattr(app.keeper, "prepare_owned_remote_cleanup", prepare)
+    async with app.run_test() as pilot:
+        await pilot.press("space")
+        await pilot.pause()
+        assert app.marked_branches == set()
+        assert "Only merged remote branches can be marked" in _status_text(app)

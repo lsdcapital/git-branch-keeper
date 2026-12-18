@@ -59,7 +59,8 @@ git-branch-keeper --debug
   afterwards - it must never report a deletion (or offer undo) that did not happen
 - Branches that exist only on the remote are analyzed by default for visibility.
   `--no-remote-branches` restores the local-only view. Every remote mutation requires
-  explicit opt-in with TUI `d` or CLI `--remote`; only then can positively merged
+  explicit opt-in with TUI `d`, TUI Space on a merged remote-only row (verifies that one
+  branch is the user's own merged PR, then joins the owned scope), or CLI `--remote`; only then can positively merged
   remote-only refs become cleanup candidates. Unmerged ones are never *auto*-selected;
   see "Remote-only branches" for the one explicit override (TUI force-mark).
 

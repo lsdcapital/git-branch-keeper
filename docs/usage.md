@@ -56,7 +56,7 @@ The TUI defaults to **Local**. Click a view button or press `v` to cycle:
 
 Switching views clears marks. Mark All applies only to the visible view. Viewing
 remote branches does not enable remote deletion: use `d` in Remote or All to
-verify and mark remote cleanup candidates. This does not open a dialog or delete
+verify and mark remote cleanup candidates (or Space to verify and mark one). This does not open a dialog or delete
 anything. Review the marks, then press Enter for the deletion confirmation.
 Confirmations show the local and remote
 deletion counts separately, including paired branches. The plain CLI and JSON
@@ -79,7 +79,7 @@ command-line `--refresh` retains its fetch/prune behavior before launching the T
 | `already in main` | Remote tip is reachable from main, but merge history is unclear | No automatic cleanup |
 
 The separate **Cleanup** column explains why a row cannot be cleaned up. For
-example, a merged remote branch says “press d for remote cleanup” in the TUI
+example, a merged remote branch says “space or d for remote cleanup” in the TUI
 (“remote-only: needs --remote” in the CLI); a stale remote branch can say
 “merge not confirmed.” Neither restriction replaces its underlying status.
 
@@ -118,7 +118,7 @@ example, a merged remote branch says “press d for remote cleanup” in the TUI
 
 2. **Force Mode Skips All Confirmations**: The `--force` flag immediately deletes branches without asking when cleanup is enabled. For legacy compatibility, `--force` also implies `--delete`. Deletions are recorded in the deletion journal and can usually be restored with `git-branch-keeper undo` (see below), but don't rely on it — remote deletions affect collaborators immediately.
 
-   **Deletion is local-only by default**: press `d` in Remote or All to verify and mark your merged remote cleanup candidates. GBK enables the verified scope and adds normal marks without opening a dialog or deleting anything; existing unrelated marks are preserved. Current checkouts and branches with uncommitted changes are not automatically marked. Review the selection, then press Enter for the single deletion confirmation. Eligibility requires a same-repository PR authored by your authenticated GitHub account, merged into the configured main branch, with no open PR and an unchanged head matching the remote-tracking tip. Missing ownership or API evidence keeps the remote. Local cleanup can still remove other eligible local branches while retaining their remotes. The final confirmation shows separate local and remote totals and each branch's deletion locations. Ownership, PR status and tips are checked again before remote deletion; a lease rejects a remote tip that changes. `d` again returns to local-only and clears remote-only marks. This selection is session-only; a refresh does not silently add new eligible remotes. Toggle off and press `d` again to select a new set. Undo restores local branches only.
+   **Deletion is local-only by default**: press `d` in Remote or All to verify and mark your merged remote cleanup candidates. GBK enables the verified scope and adds normal marks without opening a dialog or deleting anything; existing unrelated marks are preserved. Current checkouts and branches with uncommitted changes are not automatically marked. To pick one branch instead, press Space on a merged remote-only row: GBK runs the same ownership check for that branch alone and, if it passes, enables the verified scope and marks it, just as Space marks a local branch. Branches that fail the check stay unmarked and keep their remote. Review the selection, then press Enter for the single deletion confirmation. Eligibility requires a same-repository PR authored by your authenticated GitHub account, merged into the configured main branch, with no open PR and an unchanged head matching the remote-tracking tip. Missing ownership or API evidence keeps the remote. Local cleanup can still remove other eligible local branches while retaining their remotes. The final confirmation shows separate local and remote totals and each branch's deletion locations. Ownership, PR status and tips are checked again before remote deletion; a lease rejects a remote tip that changes. `d` again returns to local-only and clears remote-only marks. This selection is session-only; a refresh does not silently add new eligible remotes. Toggle off and press `d` again to select a new set. Undo restores local branches only.
 
    **Broader remote cleanup is explicit**: starting with `--remote` retains the broader **LOCAL + REMOTE** scope, including other authors' merged branches. In that explicit scope, `f` can force-mark stale, merged or unstarted remote-only branches without merge proof; protected branches, open PRs, remote access failures and changed tips still block deletion. Force-marking never bypasses ownership or merge requirements in **LOCAL + MY MERGED REMOTES**. Bulk marking and CLI `--force` continue to require merge proof for remote-only branches.
 
